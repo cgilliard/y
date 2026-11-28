@@ -70,3 +70,4 @@ compile bin/fam0	fam0.seed	src/fam0.fam0
 compile bin/cmp		fam0.seed	src/cmp.fam0
 same	bin/fam0	fam0.seed
 compile bin/fam		bin/fam0	src/fam.fam0
+compile bin/fampack	bin/fam0	src/fampack.fam0
