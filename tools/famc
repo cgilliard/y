@@ -1,0 +1,228 @@
+#!/bin/sh
+# tools/famc [-o OUT] [-L DIR]... FILE.fam -- compile a fam program, with
+# the files its `use` statements name.
+#
+# A program says what it needs with statements like
+#     use abc::def;
+# and famc finds the files: abc::def is the file abc/def.fam of the library,
+# which is lib/ here (and before it any DIR given with -L).  Those files may
+# have `use` statements of their own.  What the core (bin/fam) is given to
+# compile is, in this order:
+#     lib/use.fam       always: it is what lets the core read a `use`.
+#                       Before it, as for any file, what it names itself:
+#                       lib/base.fam
+#     the files named   each one after the files it names itself, and once
+#                       only, however many name it
+#     FILE.fam
+# What the core writes is OUT: bin/NAME for NAME.fam, if no -o says.
+#
+# A `use` statement is all on one line: `use`, a path (names, with `::`
+# between them), and `;` with whitespace or the line's end after it.  One
+# after a `//` (the rest of a line is a comment after that) does not count;
+# nor does a `use` that is the name in a definition (`:I use`).
+# famc and lib/use.fam read them the same way; one that is not written so is
+# an error, here, with its file and line.
+#
+# When the core stops with `? src XXXXXXXX`, famc says which file and line
+# that is.  (For what is wrong inside a macro, it is where the macro is.)
+#
+#   famc --list FILE.fam    only say which files would be compiled, in order
+#
+# MEM and CPU set the machine, as for tools/q32.  It needs sh, cat, wc,
+# head, mktemp and qemu-system-riscv32; and bin/fam, which scripts/build.sh
+# builds.
+
+LC_ALL=C; export LC_ALL
+set -f                                  # no file name patterns: words are words
+nl='
+'
+# whitespace is what it is for the core: a space, and tab to CR
+IFS=$(printf ' \t\n\r\013\014x'); IFS=${IFS%x}
+
+: "${MEM:=128M}"
+: "${CPU:=rv32,zicsr=true,m=false,a=false,f=false,d=false,c=false,\
+zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
+zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
+
+die() { printf 'famc: %s\n' "$*" >&2; exit 1; }
+usage() { echo "usage: famc [-o OUT] [-L DIR]... [--list] FILE.fam" >&2; exit 2; }
+
+# the repository is where this script is, one up; named from here if it can be
+case $0 in */*) root=${0%/*}/.. ;; *) root=.. ;; esac
+root=$(cd "$root" 2>/dev/null && pwd) || die "cannot find the repository"
+case $root in
+"$PWD")   pre= ;;
+"$PWD"/*) pre=${root#"$PWD"/}/ ;;
+*)        pre=$root/ ;;
+esac
+lib=${pre}lib
+core=${pre}bin/fam
+
+out= list= file= dirs=
+while [ $# -gt 0 ]; do
+        case $1 in
+        -o)     [ $# -ge 2 ] || usage; out=$2; shift ;;
+        -L)     [ $# -ge 2 ] || usage; dirs=$dirs${2%/}$nl; shift ;;
+        --list) list=1 ;;
+        -*)     usage ;;
+        *)      [ -z "$file" ] || usage; file=$1 ;;
+        esac
+        shift
+done
+[ -n "$file" ] || usage
+[ -r "$file" ] || die "cannot read $file"
+dirs=$dirs$lib
+if [ -z "$out" ]; then
+        out=${file##*/}; out=${pre}bin/${out%.fam}
+fi
+
+# is_path P -- is P names with :: between them?
+is_path() {
+        p_rest=$1
+        while :; do
+                p_name=${p_rest%%::*}
+                case $p_name in
+                ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) return 1 ;;
+                esac
+                [ "$p_name" = "$p_rest" ] && return 0
+                p_rest=${p_rest#*::}
+        done
+}
+
+# uses FILE -- the `use` statements of FILE, as lines of LINE:PATH.  One
+# that is not written properly is an error.
+uses() {
+        u_n=0
+        while IFS= read -r u_line || [ -n "$u_line" ]; do
+                u_n=$((u_n + 1))
+                # 0 no statement, 1 after `use`, 2 after the path,
+                # 3 after `:` `:M` or `:I`: the next word is a name being defined
+                u_state=0
+                for u_word in $u_line; do
+                        case $u_state in
+                        0)      case $u_word in
+                                //)     break ;;
+                                use)    u_state=1 ;;
+                                :|:M|:I) u_state=3 ;;
+                                esac
+                                continue ;;
+                        3)      u_state=0
+                                continue ;;
+                        1)      case $u_word in
+                                *\;)    u_path=${u_word%\;}; u_state=0 ;;
+                                *\;*)   die "$1:$u_n: bad use statement: whitespace must follow the ';'" ;;
+                                *)      u_path=$u_word; u_state=2 ;;
+                                esac
+                                is_path "$u_path" || die "$1:$u_n: bad use statement:" \
+                                        "'$u_path' is not a path (names, with :: between them)" ;;
+                        2)      [ "$u_word" = ";" ] || die "$1:$u_n: bad use statement:" \
+                                        "';' must follow $u_path, not '$u_word'"
+                                u_state=0 ;;
+                        esac
+                        [ $u_state -ne 0 ] || printf '%s:%s\n' "$u_n" "$u_path"
+                done
+                case $u_state in 1|2)
+                        die "$1:$u_n: bad use statement: it does not end, with ';', on its line" ;;
+                esac
+        done < "$1"
+}
+
+# module PATH -- which file is abc::def?  $found, if there is one; and
+# $f_rel, the file's name within a library, either way.
+module() {
+        f_rest=$1 f_rel=
+        while :; do
+                case $f_rest in
+                *::*)   f_rel=$f_rel${f_rest%%::*}/; f_rest=${f_rest#*::} ;;
+                *)      f_rel=$f_rel$f_rest.fam; break ;;
+                esac
+        done
+        f_ifs=$IFS; IFS=$nl
+        for f_dir in $dirs; do
+                IFS=$f_ifs
+                found=$f_dir/$f_rel
+                [ -f "$found" ] && return 0
+        done
+        IFS=$f_ifs
+        return 1
+}
+
+# add FILE -- FILE is the next file to compile.
+files=
+add() {
+        files=$files$1$nl
+}
+
+# visit FILE -- add the files FILE names that are not there yet, each after
+# what it names itself; then FILE.  ($1 is this call's own; the other
+# variables are everyone's, so nothing is kept in them across a visit.)
+seen=$nl
+visit() {
+        case $seen in *"$nl$1$nl"*) return 0 ;; esac
+        seen=$seen$1$nl
+        v_uses=$(uses "$1") || exit 1
+        for v_use in $v_uses; do
+                module "${v_use#*:}" || die "$1:${v_use%%:*}: use ${v_use#*:}:" \
+                        "there is no $f_rel in $(echo $dirs)"
+                visit "$found"
+        done
+        add "$1"
+}
+
+# lib/use.fam first, whatever is named -- after what it names itself
+[ -r "$lib/use.fam" ] || die "cannot read $lib/use.fam"
+visit "$lib/use.fam"
+visit "$file"
+
+if [ -n "$list" ]; then
+        printf '%s' "$files"
+        exit 0
+fi
+
+[ -s "$core" ] || die "there is no $core: run ${pre}scripts/build.sh"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/famc.XXXXXX") || die "cannot make a temporary directory"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# The input: the files, a newline after each (so that the last word of one
+# and the first of the next are two words), and the 0x04 that ends it.
+IFS=$nl
+for f in $files; do
+        cat "$f" || exit 1
+        echo
+done > "$tmp/in"
+printf '\004\004\004\004' >> "$tmp/in"
+
+# where -- if the core said `src XXXXXXXX`, say which file and line that is.
+where() {
+        w_text=$(cat "$tmp/out")
+        case $w_text in *"src "????????*) ;; *) return ;; esac
+        w_hex=${w_text#*src }
+        w_hex=${w_hex%"${w_hex#????????}"}
+        case $w_hex in *[!0-9A-F]*) return ;; esac
+        w_at=$((0x$w_hex))
+        for w_file in $files; do
+                w_size=$(($(wc -c < "$w_file") + 1))
+                if [ "$w_at" -lt "$w_size" ]; then
+                        echo "famc: that is $w_file:$(($(head -c "$w_at" "$w_file" | wc -l) + 1))" >&2
+                        return
+                fi
+                w_at=$((w_at - w_size))
+        done
+        echo "famc: that is the end of $file" >&2
+}
+
+qemu-system-riscv32 \
+        -machine virt -m "$MEM" -cpu "$CPU" \
+        -display none -bios none \
+        -chardev file,id=ser0,path="$tmp/out",input-path="$tmp/in" \
+        -serial chardev:ser0 \
+        -device loader,file="$core",addr=0x80000000
+status=$?
+if [ $status -ne 0 ]; then
+        echo "famc: $file: error:" >&2
+        cat "$tmp/out" >&2
+        where
+        exit 1
+fi
+cat "$tmp/out" > "$out" || die "cannot write $out"

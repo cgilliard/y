@@ -1,3 +1,4 @@
+use base;
 init
 31 lit putc
 32 lit putc

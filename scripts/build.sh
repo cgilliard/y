@@ -62,6 +62,19 @@ pack() {
         compile "$1" bin/fampack "$2"
 }
 
+# famc OUT IN -- make OUT by compiling the fam program IN with tools/famc:
+# the core compiles it, after lib/use.fam (and lib/base.fam, which that
+# names) and the files its `use` statements name.  Skipped if OUT is fresh.
+famc() {
+        fc_files=$(tools/famc --list "$2") || exit 1
+        if fresh "$1" bin/fam tools/famc $fc_files; then return 0; fi
+        echo "Building $2 → $1" >&2
+        if ! tools/famc -o "$1" "$2"; then
+                : > "$1"
+                exit 1
+        fi
+}
+
 # same A B -- stop unless files A and B are the same.  bin/cmp says: it
 # reads A and B with the 4 0x04 between them (and after, as run puts), and
 # exits with 0 if they are the same.  Neither may hold 4 0x04 in a row, or
@@ -79,4 +92,4 @@ same	bin/fam0	fam0.seed
 compile bin/fam.uncomp	bin/fam0	src/fam.fam0
 compile bin/fampack	bin/fam0	src/fampack.fam0
 pack	bin/fam		bin/fam.uncomp
-compile bin/famc	bin/fam		lib/base.fam	src/famc.fam
+famc	bin/test	src/test.fam
