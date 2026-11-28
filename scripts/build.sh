@@ -1,5 +1,7 @@
 #!/bin/sh
 
+set -e
+
 # to the repository's root, from wherever this is run
 case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac || exit 1
 
@@ -54,5 +56,5 @@ compile() {
 }
 
 compile bin/fam0	fam0.seed	src/fam0.fam0
-cmp	bin/fam0	fam0.seed || exit 1;
+cmp	bin/fam0	fam0.seed
 compile bin/fam		bin/fam0	src/fam.fam0
