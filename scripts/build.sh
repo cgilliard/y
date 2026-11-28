@@ -54,5 +54,5 @@ compile() {
 }
 
 compile bin/fam0	fam0.seed	src/fam0.fam0
-cmp	bin/fam0	fam0.seed
+cmp	bin/fam0	fam0.seed || exit 1;
 compile bin/fam		bin/fam0	src/fam.fam0
