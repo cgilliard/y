@@ -24,9 +24,7 @@ fresh() {
 # together; it is left there.
 run() {
         r_program=$1; r_out=$2; shift 2
-        # the input ends with 0x04; the linker wants four of them after its
-        # last object, and the others stop at the first.  bin/end.bin is
-        # those four bytes, made here the first time.
+        # the input ends with 4 0x04;
         [ -s bin/end.bin ] || printf '\004\004\004\004' > bin/end.bin
         cat "$@" bin/end.bin > bin/build.in
         qemu-system-riscv32 \
@@ -55,21 +53,6 @@ compile() {
         fi
 }
 
-# verify A B -- stop the build unless the files A and B are identical.
-# bin/same, a fam program, compares them: it exits with 1 if they differ and
-# writes nothing.  A note in bin/<A's name>.same says the check was made;
-# then it is made again only when A, B or bin/same changes.
-verify() {
-        note=bin/${1##*/}.same
-        if fresh "$note" bin/same "$1" "$2"; then return 0; fi
-        echo "Verifying $1 = $2" >&2
-        if ! run bin/same "$note" "$1" "$2"; then
-                echo "ERROR: Build failed! Root of trust was tampered with?" >&2
-                : > "$note"
-                exit 1
-        fi
-        echo "$1 and $2 are identical" > "$note"
-}
-
-compile bin/fam0      fam0.seed src/fam0.fam0
+compile bin/fam0	fam0.seed	src/fam0.fam0
 cmp	bin/fam0	fam0.seed
+compile bin/fam		bin/fam0	src/fam.fam0
