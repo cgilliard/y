@@ -11,9 +11,32 @@ zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 
 # fresh OUT IN... -- is OUT there, not empty, and newer than every IN?
 fresh() {
+	[ -z "$BUILD_ALL" ] && [ -s "$1" ] || return 1
         f_out=$1; shift
         for f_in; do [ "$f_in" -nt "$f_out" ] && return 1; done
         return 0
+}
+
+# run PROGRAM OUT IN... -- run PROGRAM under QEMU with the INs, one after
+# another, as what it reads from the serial port; what it writes is OUT.
+# $input, if set, is more for QEMU's command line, for this run only.
+# Its exit status is the program's.  bin/build.in is where the input is put
+# together; it is left there.
+run() {
+        r_program=$1; r_out=$2; shift 2
+        # the input ends with 0x04; the linker wants four of them after its
+        # last object, and the others stop at the first.  bin/end.bin is
+        # those four bytes, made here the first time.
+        [ -s bin/end.bin ] || printf '\004\004\004\004' > bin/end.bin
+        cat "$@" bin/end.bin > bin/build.in
+        qemu-system-riscv32 \
+                -machine virt -m "$MEM" -cpu "$CPU" \
+                -display none -bios none \
+                -chardev file,id=ser0,path="$r_out",input-path=bin/build.in \
+                -serial chardev:ser0 $input \
+                -device loader,file="$r_program",addr=0x80000000
+        r_status=$?; input=
+        return $r_status
 }
 
 # compile OUT PROGRAM IN... -- make OUT by running PROGRAM over the INs.
@@ -48,6 +71,5 @@ verify() {
         echo "$1 and $2 are identical" > "$note"
 }
 
-# the core, a minimal macro compiler, built by the seed from its hex
-compile bin/fam   fam0.seed src/fam.fam0
-cmp bin/fam0      fam0.seed
+compile bin/fam0      fam0.seed src/fam0.fam0
+cmp	bin/fam0	fam0.seed
