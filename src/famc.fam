@@ -1,0 +1,6 @@
+init
+31 lit putc
+32 lit putc
+33 lit putc
+0A lit putc
+bye

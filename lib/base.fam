@@ -1,0 +1,148 @@
+:I //
+63FC2401 ,
+83C20400 ,
+93841400 ,
+1303A000 ,
+63846200 ,
+6FF0DFFE ,
+;
+
+// nxchar  ( C: -- ch )   read next source byte AND advance s1.
+//         compile-time fragment; clobbers t0, pushes to cstack.
+:M nxchar
+63F82401 ,   // bgeu s1, s2, nx_eof
+83C20400 ,   // lbu  t0, 0(s1)
+93841400 ,   // addi s1, s1, 1
+6F008000 ,   // jal  x0, nx_push
+93024000 ,   // addi t0, x0, 0x04        ( nx_eof: EOT sentinel )
+1302C2FF ,   // addi tp, tp, -4          ( nx_push )
+23205200 ,   // sw   t0, 0(tp)
+;
+
+// pxchar  ( C: -- ch )   peek next source byte; does NOT advance s1.
+//         compile-time fragment; clobbers t0, pushes to cstack.
+:M pxchar
+63F62401 ,   // bgeu s1, s2, px_eof
+83C20400 ,   // lbu  t0, 0(s1)
+6F008000 ,   // jal  x0, px_push
+93024000 ,   // addi t0, x0, 0x04        ( px_eof: EOT sentinel )
+1302C2FF ,   // addi tp, tp, -4          ( px_push )
+23205200 ,   // sw   t0, 0(tp)
+;
+
+// skipch  ( C: -- )      advance s1 one byte (discard), bounded by s2.
+//         compile-time fragment; no cstack effect.
+:M skipch
+63F42401 ,   // bgeu s1, s2, sk_end
+93841400 ,   // addi s1, s1, 1
+;
+
+// bye   ( -- )   RUNTIME: clean program shutdown (process exit 0).
+//        a `:` word — called, not inlined (no perf need; saves binary).
+: bye
+B7021000 ,   // lui  t0, 0x100           ( SiFive finisher 0x100000 )
+37530000 ,   // lui  t1, 0x5
+13035355 ,   // addi t1, t1, 0x555       ( 0x5555 = PASS -> exit 0 )
+23A06200 ,   // sw   t1, 0(t0)
+6F000000 ,   // jal  x0, .               ( spin until QEMU exits )
+;
+
+// abort  ( C: -- )   COMPILE-TIME: abort — print '?' + LF to the UART,
+//         then exit code 1. compile-time fragment (for :I scanners).
+:M abort
+B7020010 ,   // lui  t0, 0x10000         ( UART base 0x10000000 )
+03C35200 ,   // lbu  t1, 5(t0)           ( ca1: LSR )
+13730302 ,   // andi t1, t1, 0x20        ( THR-empty bit )
+E30C03FE ,   // beqz t1, ca1
+1303F003 ,   // addi t1, x0, 0x3F        ( '?' )
+23806200 ,   // sb   t1, 0(t0)
+03C35200 ,   // lbu  t1, 5(t0)           ( ca2 )
+13730302 ,   // andi t1, t1, 0x20
+E30C03FE ,   // beqz t1, ca2
+1303A000 ,   // addi t1, x0, 0x0A        ( LF )
+23806200 ,   // sb   t1, 0(t0)
+B7021000 ,   // lui  t0, 0x100           ( SiFive finisher 0x100000 )
+37330100 ,   // lui  t1, 0x13
+13033333 ,   // addi t1, t1, 0x333       ( 0x00013333 = FAIL -> exit 1 )
+23A06200 ,   // sw   t1, 0(t0)
+6F000000 ,   // jal  x0, ca3             ( spin until QEMU exits )
+;
+
+// init  ( -- )   RUNTIME: set up the return-id (RID) stack used by
+//        every `:`-word call, the bump allocator, and the data stack.
+//          s10 = gp             RID-stack floor / overflow bound
+//          s11 = gp + 0x1000    RID-stack top (1024 entries, grows DOWN)
+//          gp  = gp + 0x1000    heap base — first free byte ABOVE the
+//                               RID stack (bump-allocate upward from here)
+//          sp  = gp + 64 MiB    data-stack top (grows DOWN toward the heap;
+//                               64 MiB of headroom shared between the two)
+//        runtime fragment; must run before any `:`-word call.
+:M init
+138D0100 ,   // addi s10, gp, 0          ( s10 = gp = RID floor / region base )
+B7120000 ,   // lui  t0, 0x1             ( t0 = 0x1000 )
+B38D5100 ,   // add  s11, gp, t0         ( s11 = gp + 0x1000 = RID top )
+//        Variable region: 16 KiB (4096 cells) at [s10+0x1000, s10+0x5000), i.e.
+//        right after the RID stack. VARBASE = s10 + 0x1000. The `variable` word
+//        hands out fixed cells here, so they live in DATA (not code).
+B7520000 ,   // lui  t0, 0x5             ( t0 = 0x5000 = 0x1000 RID + 0x4000 vars )
+B3815100 ,   // add  gp,  gp, t0         ( gp += 0x5000 = heap base, above RID+vars )
+B7020004 ,   // lui  t0, 0x4000          ( t0 = 0x04000000 = 64 MiB )
+33815100 ,   // add  sp,  gp, t0         ( sp = gp + 64 MiB = data-stack top )
+B7020100 ,   // lui  t0, 0x10            ( t0 = 0x10000 = 64 KiB )
+330C5100 ,   // add  s8, sp, t0          ( s8 = loop-control stack top, grows down )
+;
+
+// lit   ( C: n -- )   COMPILE-TIME: pop n from the cstack and EMIT code
+//        that pushes n onto the runtime data stack. The counterpart to
+//        `,` (which emits a literal WORD); `lit` emits a runtime PUSH.
+//        Emits  lui t1,%hi ; addi t1,t1,%lo ; addi sp,sp,-4 ; sw t1,0(sp)
+//        — lui+addi covers the full 32-bit range (the +0x800 rounds %hi
+//        so a set bit 11 in %lo doesn't corrupt it). :I word.
+:I lit
+63628205 ,   // bltu tp, s8, work        ( cstack has an item -> work; else abort )
+abort        // cstack underflow (16-instr fragment)
+83220200 ,   // work: lw t0, 0(tp)       ( t0 = n )
+13024200 ,   // addi tp, tp, 4           ( pop cstack )
+930F1000 ,   // addi t6, x0, 1
+939FBF00 ,   // slli t6, t6, 11          ( t6 = 0x800 )
+3383F201 ,   // add  t1, t0, t6          ( n + 0x800 )
+1353C300 ,   // srli t1, t1, 12          ( t1 = %hi )
+9313C300 ,   // slli t2, t1, 12
+B3837240 ,   // sub  t2, t0, t2          ( t2 = %lo, signed )
+130E1000 ,   // addi t3, x0, 1
+131ECE00 ,   // slli t3, t3, 12
+130EFEFF ,   // addi t3, t3, -1          ( t3 = 0xFFF )
+B3F3C301 ,   // and  t2, t2, t3          ( mask %lo to 12 bits )
+931EC300 ,   // slli t4, t1, 12          ( lui imm field )
+130F7033 ,   // addi t5, x0, 0x337       ( lui t1 opcode template )
+B3EEEE01 ,   // or   t4, t4, t5
+23A0D101 ,   // sw   t4, 0(gp)           ( emit: lui t1, %hi )
+93814100 ,   // addi gp, gp, 4
+939E4301 ,   // slli t4, t2, 20          ( addi imm field )
+370F0300 ,   // lui  t5, 0x30
+130F3F31 ,   // addi t5, t5, 0x313       ( addi t1,t1 opcode template )
+B3EEEE01 ,   // or   t4, t4, t5
+23A0D101 ,   // sw   t4, 0(gp)           ( emit: addi t1, t1, %lo )
+93814100 ,   // addi gp, gp, 4
+B70EC1FF ,   // lui  t4, 0xFFC10
+938E3E11 ,   // addi t4, t4, 0x113       ( = 0xFFC10113 )
+23A0D101 ,   // sw   t4, 0(gp)           ( emit: addi sp, sp, -4 )
+93814100 ,   // addi gp, gp, 4
+B72E6100 ,   // lui  t4, 0x612
+938E3E02 ,   // addi t4, t4, 0x23        ( = 0x00612023 )
+23A0D101 ,   // sw   t4, 0(gp)           ( emit: sw t1, 0(sp) )
+93814100 ,   // addi gp, gp, 4
+;
+
+// putc  ( c -- )   RUNTIME: pop a byte off the data stack, write to UART.
+//        a `:` word (called, not inlined).
+: putc
+B7020010 ,   // lui  t0, 0x10000         ( UART base )
+03C35200 ,   // lbu  t1, 5(t0)           ( LSR )
+13730302 ,   // andi t1, t1, 0x20        ( THR-empty bit )
+E30C03FE ,   // beqz t1, -8              ( wait until ready )
+03230100 ,   // lw   t1, 0(sp)           ( pop the byte )
+13014100 ,   // addi sp, sp, 4
+23806200 ,   // sb   t1, 0(t0)           ( write to UART )
+;
+

@@ -79,4 +79,4 @@ same	bin/fam0	fam0.seed
 compile bin/fam.uncomp	bin/fam0	src/fam.fam0
 compile bin/fampack	bin/fam0	src/fampack.fam0
 pack	bin/fam		bin/fam.uncomp
-
+compile bin/famc	bin/fam		lib/base.fam	src/famc.fam
