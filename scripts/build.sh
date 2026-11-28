@@ -55,6 +55,13 @@ compile() {
         fi
 }
 
+# pack OUT IN -- make OUT, the fam binary IN packed: it unpacks itself and
+# runs.  bin/fampack does it; IN must be a binary the core or the linker
+# wrote.  Skipped if OUT is fresh.
+pack() {
+        compile "$1" bin/fampack "$2"
+}
+
 # same A B -- stop unless files A and B are the same.  bin/cmp says: it
 # reads A and B with the 4 0x04 between them (and after, as run puts), and
 # exits with 0 if they are the same.  Neither may hold 4 0x04 in a row, or
@@ -69,5 +76,7 @@ same() {
 compile bin/fam0	fam0.seed	src/fam0.fam0
 compile bin/cmp		fam0.seed	src/cmp.fam0
 same	bin/fam0	fam0.seed
-compile bin/fam		bin/fam0	src/fam.fam0
+compile bin/fam.uncomp	bin/fam0	src/fam.fam0
 compile bin/fampack	bin/fam0	src/fampack.fam0
+pack	bin/fam		bin/fam.uncomp
+

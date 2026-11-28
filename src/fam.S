@@ -243,8 +243,16 @@ Lleft_\mid:
 .Lsn_nf\@:
 .endm
 
+# The core starts as every fam binary does (the nop before this is the one
+# s2fam0.py puts first): nop ; j +12 ; <two words> ; auipc gp, HI ;
+# addi gp, gp, LO -- the last two giving gp the address just past the binary.
+# fampack reads the binary's size from them, so the core can be packed.
 _start:
-    LOAD_ADDRESS s10, data              # data: the page after the code (code and data on
+    j       1f                          # j +12: over the two words
+    j       .                           # (the two words: not used here, and
+    j       .                           # not run)
+1:  LOAD_ADDRESS gp, data               # gp = just past the binary
+    mv      s10, gp                     # data: the page after the code (code and data on
     li      t0, 4095                    # separate pages)
     add     s10, s10, t0                # everything the compiler writes is placed from s10
     li      t0, -4096
