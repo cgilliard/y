@@ -55,6 +55,18 @@ compile() {
         fi
 }
 
+# same A B -- stop unless files A and B are the same.  bin/cmp says: it
+# reads A and B with the 4 0x04 between them (and after, as run puts), and
+# exits with 0 if they are the same.  Neither may hold 4 0x04 in a row, or
+# end with one.
+same() {
+        if ! run bin/cmp bin/cmp.out "$1" bin/end.bin "$2"; then
+                echo "build.sh: $1 and $2 differ" >&2
+                exit 1
+        fi
+}
+
 compile bin/fam0	fam0.seed	src/fam0.fam0
-cmp	bin/fam0	fam0.seed
+compile bin/cmp		fam0.seed	src/cmp.fam0
+same	bin/fam0	fam0.seed
 compile bin/fam		bin/fam0	src/fam.fam0
