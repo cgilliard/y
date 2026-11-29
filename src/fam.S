@@ -27,14 +27,19 @@
 #   gp  = the library's heap pointer: a bump allocator for code that runs at
 #         compile time (immediate words), as s3 is for a program at run time.
 #         The core sets it once, in _start, to the start of the library's
-#         heap -- LIB_HEAP bytes above the fam stack, [s7 + STACK_TOP,
+#         heap -- LIB_HEAP bytes above the cstack, [s7 + STACK_TOP,
 #         s7 + STACK_TOP + LIB_HEAP) -- and never touches it or that
 #         memory again.  Code that allocates checks that limit itself.
-#   sp  = fam internal stack pointer
-#   tp  = cstack pointer (the program's compile-time data stack)
+#   sp  = cstack pointer: the compile-time data stack, as sp is a program's
+#         data stack at run time (64 KiB, grows down; hex literals are pushed
+#         on it, `,` pops it)
+#   tp  = fam stack pointer: the core's own stack (macro nesting, and the
+#         frames of gen_bst and emit_island; 1 KiB, grows down)
 #   s6  = name table cursor (append point)
 #   s7  = name table base
-#   s8  = cstack top bound (underflow check)
+#   s8  = cstack top bound (underflow check).  NOTE: at run time s8 is
+#         something else, a program's loop-control stack top -- the one
+#         register left that means different things in the two.
 #   s9  = cstack bottom bound (overflow check)
 #   s10 = return-id stack bottom
 #   s11 = return-id stack pointer
@@ -57,10 +62,15 @@ _base\@:
 
 # Where the regions above the name table are, from its base (s7): the name
 # table and the call-site table are 1 MiB each, then the heap is 5 MiB, the
-# fam stack 1 KiB, and the library's heap 16 MiB.
-.equ    HEAP_TOP,  0x700000         # the heap's end = the fam stack's floor
-.equ    STACK_TOP, 0x700400         # the fam stack's top = the library heap's start
+# cstack 64 KiB, and the library's heap 16 MiB.
+.equ    HEAP_TOP,  0x700000         # the heap's end = the cstack's bottom
+.equ    STACK_TOP, 0x710000         # the cstack's top = the library heap's start
 .equ    LIB_HEAP,  0x1000000        # 16 MiB
+
+# The fam stack is the 1 KiB after the return-id stack, from the data's
+# start (s10); the immediate-word region begins where it ends.
+.equ    FAM_STACK_FLOOR, 0x1000     # = the return-id stack's top
+.equ    FAM_STACK_TOP,   0x1400     # = the immediate-word region's base
 
 # --- call-site emission --------------------------------------------------
 
@@ -170,10 +180,10 @@ Lleft_\mid:
 #   big-endian (memory order) to the output (s3), advancing s3 by 4.
 #   Panics on cstack underflow (',' with nothing pushed). Clobbers t0, t1.
 .macro PROC_COMMA
-    bgeu    tp, s8, __panic             # cstack underflow (nothing to pop)
+    bgeu    sp, s8, __panic             # cstack underflow (nothing to pop)
     CHECK_HEAP 4, t1                    # room for 4 output bytes?
-    lw      t0, 0(tp)                   # pop cstack
-    addi    tp, tp, 4
+    lw      t0, 0(sp)                   # pop cstack
+    addi    sp, sp, 4
     srli    t1, t0, 24                  # emit MSB-first
     sb      t1, 0(s3)
     srli    t1, t0, 16
@@ -214,9 +224,9 @@ Lleft_\mid:
     addi    t3, t3, 1
     j       .Lph_d\@
 .Lph_push\@:
-    addi    tp, tp, -4                  # push value onto cstack
-    bltu    tp, s9, __panic             # cstack overflow
-    sw      t0, 0(tp)
+    addi    sp, sp, -4                  # push value onto cstack
+    bltu    sp, s9, __panic             # cstack overflow
+    sw      t0, 0(sp)
 .endm
 
 # SCAN_NAME start, end, found -- pack the token [\start,\end) (<=8 bytes) into
@@ -273,17 +283,16 @@ _start:
     add     s10, s10, t0                # everything the compiler writes is placed from s10
     li      t0, -4096
     and     s10, s10, t0
-    li      t0, 0x1000
-    add     s9, s10, t0                 # cstack bottom = data+0x1000 (= RID top)
-    mv      s11, s9                     # return-id stack top
-    addi    tp, s9, 0x400               # cstack top = bottom + 1 KiB
-    mv      s8, tp                      # s8 = cstack top bound (underflow check)
-    # Immediate-word region: 256 KB at data+0x1400 (right after the cstack), so a
+    li      t0, FAM_STACK_FLOOR
+    add     s11, s10, t0                # return-id stack top = data+0x1000
+    li      t0, FAM_STACK_TOP
+    add     tp, s10, t0                 # tp = fam stack top = data+0x1400: 1 KiB, down to the RID top
+    # Immediate-word region: 256 KB at data+0x1400 (right after the fam stack), so a
     # :I body's `j __dispatch` / `j imm_tramp->entry` stay within the 1 MiB jump
     # reach. Header: word0 = bump cursor (next free); word1 = stashed output cursor,
     # nonzero only while a :I body is being compiled (the in-:I flag). The region
     # is addressed later as s10+0x1400 (s10 = data, pinned).
-    addi    t2, tp, 8                   # cursor = region base + 8 (past 2-word header)
+    addi    t2, tp, 8                   # cursor = region base + 8 (past 2-word header; the base is where tp is now)
     sw      t2, 0(tp)                   # word0 = immediate cursor
     sw      zero, 4(tp)                 # word1 = 0 (not in a :I definition)
     li      t0, 0x40000                 # 256 KB immediate region
@@ -308,15 +317,18 @@ _start:
     li      t0, 0x100000                # 1 MB call-site table (262,136 sites)
     add     s3, t1, t0                  # heap base = after the call-site table
     # Memory above the heap base splits into DISJOINT fixed regions: the heap
-    # [base, base+5MiB), a 1 KiB fam stack [base+5MiB, base+5MiB+0x400), and
-    # the library's heap, LIB_HEAP bytes from there.  sp is the stack top
-    # (grows down within its 1 KiB).  The heap ceiling and the stack top are
-    # constants from s7 (HEAP_TOP, STACK_TOP) -- no heap/stack relational
-    # coupling.  5 MiB: with the tables above, the core's own regions fit in
-    # 8 MiB.
-    li      sp, STACK_TOP              # past the tables, 5 MiB heap + 1 KiB fam stack
-    add     sp, sp, s7                 # sp = stack top
-    mv      gp, sp                     # gp = the library's heap: the core is done with gp
+    # [base, base+5MiB), the 64 KiB cstack [base+5MiB, base+5MiB+64KiB), and
+    # the library's heap, LIB_HEAP bytes from there.  sp is the cstack's top
+    # (grows down within its 64 KiB; s9 and s8 are its bounds).  The heap
+    # ceiling and the cstack's top are constants from s7 (HEAP_TOP,
+    # STACK_TOP) -- no heap/stack relational coupling.  5 MiB: with the
+    # tables above, the core's own regions fit in 8 MiB.
+    li      t0, HEAP_TOP
+    add     s9, s7, t0                  # s9 = cstack bottom bound (overflow check)
+    li      t0, STACK_TOP
+    add     s8, s7, t0                  # s8 = cstack top bound (underflow check)
+    mv      sp, s8                      # sp = the cstack, empty
+    mv      gp, s8                      # gp = the library's heap: the core is done with gp
     mv      a0, s3                      # input start
     li      t0, 0x100000
     add     t0, s7, t0
@@ -333,14 +345,14 @@ _start:
 # Per token: hex literal -> push to cstack; ',' -> pop+emit; ':M name .. ;' ->
 # define a macro (record its body span, emit nothing); a defined name -> expand
 # its macro body inline. Macro expansion saves the resume (cursor,limit) on the
-# sp stack and switches the cursor to the body span; nesting works via that
+# tp stack and switches the cursor to the body span; nesting works via that
 # stack. An unmatched ';' or undefined name -> __panic (??? comes later).
 #   s1 = source cursor   s2 = current limit (input end, or a macro body end)
 #   s3 = output cursor   s4/s5 = scratch in :M handler
 compile:
     mv      s1, a0                      # source cursor = input start
     mv      s2, a1                      # limit = input end
-    # sp is the fam stack's top (s7 + STACK_TOP) here: the macro stack is empty.
+    # tp is the fam stack's top (s10 + FAM_STACK_TOP) here: the macro stack is empty.
     li      ra, 0                       # ra = current ':' definition skip-jump (0 = none)
     # Output goes on the heap right after the input. Align the cursor (s3 =
     # input end) up to a 4-byte boundary; that becomes the output base.
@@ -452,7 +464,7 @@ compile:
     li      t0, 0x100000
     add     t0, s7, t0
     lw      t0, 28(t0)
-    bne     tp, t0, __panic             # unbalanced control flow in the definition
+    bne     sp, t0, __panic             # unbalanced control flow in the definition
     # finish the word: emit its return, then backpatch the skip-jump
     li      t0, 0x100000
     add     t0, s7, t0
@@ -524,7 +536,7 @@ compile:
     addi    s3, s3, 4
     li      t0, 0x100000
     add     t0, s7, t0
-    sw      tp, 28(t0)                  # the cstack as the body starts (checked at ';')
+    sw      sp, 28(t0)                  # the cstack as the body starts (checked at ';')
     mv      a2, t2                      # name start
     mv      a3, s1                      # name end
     li      a4, 1                       # kind = WORD
@@ -570,12 +582,12 @@ compile:
     beq     a5, t0, .Lc_invimm          # kind == 2 -> run the immediate word now
     bnez    a5, .Lc_callword            # kind == 1 (word) -> call (Part 2)
     # macro -- save resume point, jump into the body
-    addi    sp, sp, -8
-    li      t0, HEAP_TOP
-    add     t0, s7, t0                  # t0 = stack floor (= heap top)
-    bltu    sp, t0, __panic             # macro nesting overflowed its 1 KiB stack
-    sw      s1, 0(sp)                   # resume cursor
-    sw      s2, 4(sp)                   # resume limit
+    addi    tp, tp, -8
+    li      t0, FAM_STACK_FLOOR
+    add     t0, s10, t0                 # t0 = the fam stack's floor (= RID top)
+    bltu    tp, t0, __panic             # macro nesting overflowed its 1 KiB stack
+    sw      s1, 0(tp)                   # resume cursor
+    sw      s2, 4(tp)                   # resume limit
     mv      s1, a6                      # cursor = body start
     mv      s2, a7                      # limit  = body end
     j       .Lc_next
@@ -648,12 +660,12 @@ compile:
 
 # Reached the current limit. Pop a saved macro frame, or finish at top level.
 .Lc_endspan:
-    li      t0, STACK_TOP
-    add     t0, s7, t0                  # the fam stack's top
-    beq     sp, t0, .Lc_done            # macro stack empty -> done
-    lw      s1, 0(sp)                   # resume cursor
-    lw      s2, 4(sp)                   # resume limit
-    addi    sp, sp, 8
+    li      t0, FAM_STACK_TOP
+    add     t0, s10, t0                 # the fam stack's top
+    beq     tp, t0, .Lc_done            # macro stack empty -> done
+    lw      s1, 0(tp)                   # resume cursor
+    lw      s2, 4(tp)                   # resume limit
+    addi    tp, tp, 8
     j       .Lc_next
 .Lc_done:
     # A definition still open at the end of the input -- a ':' or ':I' with no
@@ -666,7 +678,7 @@ compile:
     # And no control flow left open: an `if` without its `then`, a `begin`
     # without its end, at the top level or in a Test block, leaves its
     # placeholder on the cstack, never patched.
-    bne     tp, s8, __panic             # unbalanced control flow
+    bne     sp, s8, __panic             # unbalanced control flow
     # Halt at the program end: a program that runs off its end -- or whose
     # final action is a call that returns to the EOT position -- lands here
     # instead of falling into the last island. (A real program exits before this.)
@@ -792,7 +804,7 @@ patch_la:
 #       <right subtree>  (fall-through, t0>mid)    Lleft: <left subtree>
 #   A leaf (lo==hi) is just `j site[lo]`; the range check upstream guarantees
 #   a valid id reaches the right leaf. Recursive: lo/hi/mid/jleft live in a
-#   16-byte sp frame across the two recursive calls. site[id] = *((s7+0x100000)
+#   16-byte tp frame across the two recursive calls. site[id] = *((s7+0x100000)
 #   + 32 + id*4).  Clobbers t0-t6, a0-a1 (frame-saved values reloaded each time).
 gen_bst:
     blt     a1, a0, .Lgb_done           # lo > hi: empty subtree
@@ -806,15 +818,15 @@ gen_bst:
 .Lgb_done:
     RET
 .Lgb_node:
-    addi    sp, sp, -16                 # frame: [lo, hi, mid, jleft]
-    li      t0, HEAP_TOP
-    add     t0, s7, t0                  # t0 = stack floor (= heap top)
-    bltu    sp, t0, __panic             # frame overflowed its 1 KiB stack
-    sw      a0, 0(sp)                   # lo
-    sw      a1, 4(sp)                   # hi
+    addi    tp, tp, -16                 # frame: [lo, hi, mid, jleft]
+    li      t0, FAM_STACK_FLOOR
+    add     t0, s10, t0                 # t0 = the fam stack's floor (= RID top)
+    bltu    tp, t0, __panic             # frame overflowed its 1 KiB stack
+    sw      a0, 0(tp)                   # lo
+    sw      a1, 4(tp)                   # hi
     add     t3, a0, a1
     srli    t3, t3, 1
-    sw      t3, 8(sp)                   # mid = (lo + hi) / 2
+    sw      t3, 8(tp)                   # mid = (lo + hi) / 2
     mv      a0, t3                      # li t1, mid   (lui+addi: mid may exceed 2047)
     li      a1, 0x337                   #   lui t1, 0
     li      a2, 0x30313                 #   addi t1, t1, 0
@@ -823,7 +835,7 @@ gen_bst:
     CALL    emit_word
     li      t3, 0x100020                # j site[mid]
     add     t3, s7, t3
-    lw      t4, 8(sp)
+    lw      t4, 8(tp)
     slli    t4, t4, 2
     add     t3, t3, t4
     lw      a0, 0(t3)
@@ -831,12 +843,12 @@ gen_bst:
     li      a0, 0x0062D463             # bge t0, t1, +8  (t0>=mid -> skip left jump)
     CALL    emit_word
     mv      t5, s3                      # jleft = slot of the placeholder j
-    sw      t5, 12(sp)
+    sw      t5, 12(tp)
     li      a0, 0x6F                   # j Lleft  (placeholder, backpatched below)
     CALL    emit_word
-    lw      t3, 8(sp)                   # recurse right: gen_bst(mid+1, hi)
+    lw      t3, 8(tp)                   # recurse right: gen_bst(mid+1, hi)
     addi    a0, t3, 1
-    lw      a1, 4(sp)
+    lw      a1, 4(tp)
     CALL    gen_bst
     # Patch the left-jump placeholder. The left subtree is gen_bst(lo, mid-1),
     # which is EMPTY when mid==lo (a 2-element node [lo, lo+1]). For a valid id
@@ -844,22 +856,22 @@ gen_bst:
     # point it at a `j .` self-loop halt rather than at the next code / EOF
     # (which is where `s3` lands when nothing follows). Matches the upstream
     # range-check sentinel; keeps the CFG closed and every dead edge bounded.
-    lw      t3, 8(sp)                   # mid
-    lw      t4, 0(sp)                   # lo
-    lw      a0, 12(sp)                  # Lleft placeholder slot
+    lw      t3, 8(tp)                   # mid
+    lw      t4, 0(tp)                   # lo
+    lw      a0, 12(tp)                  # Lleft placeholder slot
     beq     t3, t4, .Lgb_left_empty     # mid==lo -> left empty -> halt, no recurse
     mv      a1, s3                      # left non-empty: Lleft -> left subtree (s3)
     CALL    patch_j
-    lw      a0, 0(sp)                   # recurse left: gen_bst(lo, mid-1)
-    lw      t3, 8(sp)
+    lw      a0, 0(tp)                   # recurse left: gen_bst(lo, mid-1)
+    lw      t3, 8(tp)
     addi    a1, t3, -1
     CALL    gen_bst
-    addi    sp, sp, 16
+    addi    tp, tp, 16
     RET
 .Lgb_left_empty:
     mv      a1, a0                      # target = the j's own address -> `j .` halt
     CALL    patch_j
-    addi    sp, sp, 16
+    addi    tp, tp, 16
     RET
 
 # emit_island -- a0 = 1 for the last (at EOT), 0 otherwise.  Every jump the
@@ -882,23 +894,23 @@ gen_bst:
 #   field1), which jumps to the word or to its relay in the island before.
 #   Each jump spans at most a segment and an island.  The first island also
 #   patches the __ret slot (s0+8), which the first segment's `;`s jump to.
-#   Uses a 16-byte sp frame: [last, over slot, ret, chk].  Clobbers t0-t6, a0-a7.
+#   Uses a 16-byte tp frame: [last, over slot, ret, chk].  Clobbers t0-t6, a0-a7.
 emit_island:
-    addi    sp, sp, -16
-    li      t0, HEAP_TOP
-    add     t0, s7, t0                  # t0 = stack floor (= heap top)
-    bltu    sp, t0, __panic             # frame overflowed its 1 KiB stack
-    sw      a0, 0(sp)                   # last?
+    addi    tp, tp, -16
+    li      t0, FAM_STACK_FLOOR
+    add     t0, s10, t0                 # t0 = the fam stack's floor (= RID top)
+    bltu    tp, t0, __panic             # frame overflowed its 1 KiB stack
+    sw      a0, 0(tp)                   # last?
     bnez    a0, 1f
-    sw      s3, 4(sp)                   # the `j over` slot
+    sw      s3, 4(tp)                   # the `j over` slot
     li      a0, 0x6F                    # j over  (placeholder, patched below)
     CALL    emit_word
-1:  sw      s3, 8(sp)                   # ret
+1:  sw      s3, 8(tp)                   # ret
     li      a0, 0x000DA283              # lw t0, 0(s11)   (pop return-id)
     CALL    emit_word
     li      a0, 0x004D8D93              # addi s11, s11, 4
     CALL    emit_word
-    sw      s3, 12(sp)                  # chk
+    sw      s3, 12(tp)                  # chk
     li      t3, 0x100000
     add     t3, s7, t3                  # t3 = call-site table base
     lw      a0, 8(t3)                   # the previous island's forward jump ...
@@ -910,7 +922,7 @@ emit_island:
     lw      t4, 4(t3)                   # the first island?
     bnez    t4, 3f
     addi    a0, s0, 8                   # then __ret (s0+8) ...
-    lw      a1, 8(sp)                   # ... jumps to its ret
+    lw      a1, 8(tp)                   # ... jumps to its ret
     CALL    patch_j
 3:  li      t3, 0x100000
     add     t3, s7, t3
@@ -940,7 +952,7 @@ emit_island:
     li      t3, 0x100000
     add     t3, s7, t3
     sw      zero, 8(t3)
-    lw      t4, 0(sp)
+    lw      t4, 0(tp)
     bnez    t4, 5f                      # the last: j .  (a corrupt id halts)
     sw      s3, 8(t3)                   # else the next island patches it
 5:  li      a0, 0x6F                    # j .  (placeholder)
@@ -954,12 +966,12 @@ emit_island:
     lw      a0, 12(t3)                  # lo
     addi    a1, t5, -1                  # hi = N - 1
     sw      t5, 12(t3)                  # the next segment starts at N
-    lw      t4, 12(sp)
+    lw      t4, 12(tp)
     sw      t4, 4(t3)                   # its previous chk is this one
-    lw      t4, 8(sp)
+    lw      t4, 8(tp)
     sw      t4, 20(t3)                  # its `;`s jump to this ret
     CALL    gen_bst                     # this segment's return sites
-    lw      t4, 0(sp)
+    lw      t4, 0(tp)
     bnez    t4, 9f
     mv      t2, s7                      # a relay for every ':' word
 6:  bgeu    t2, s6, 8f
@@ -977,13 +989,13 @@ emit_island:
     CALL    emit_j
 7:  addi    t2, t2, 20
     j       6b
-8:  lw      a0, 4(sp)                   # j over -> here
+8:  lw      a0, 4(tp)                   # j over -> here
     mv      a1, s3
     CALL    patch_j
     li      t3, 0x100000
     add     t3, s7, t3
     sw      s3, 16(t3)                  # the spacing counts from here
-9:  addi    sp, sp, 16
+9:  addi    tp, tp, 16
     RET
 
 # imm_tramp -- one-slot trampoline for invoking an immediate word at a runtime-

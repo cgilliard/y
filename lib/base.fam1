@@ -7,6 +7,9 @@
 6FF0DFFE ,
 ;
 
+// The cstack, the compile-time data stack that ( C: ... ) is about, is sp's
+// at compile time -- as the data stack is sp's at run time.
+
 // nxchar  ( C: -- ch )   read next source byte AND advance s1.
 //         compile-time fragment; clobbers t0, pushes to cstack.
 :M nxchar
@@ -15,8 +18,8 @@
 93841400 ,   // addi s1, s1, 1
 6F008000 ,   // jal  x0, nx_push
 93024000 ,   // addi t0, x0, 0x04        ( nx_eof: EOT sentinel )
-1302C2FF ,   // addi tp, tp, -4          ( nx_push )
-23205200 ,   // sw   t0, 0(tp)
+1301C1FF ,   // addi sp, sp, -4          ( nx_push )
+23205100 ,   // sw   t0, 0(sp)
 ;
 
 // pxchar  ( C: -- ch )   peek next source byte; does NOT advance s1.
@@ -26,8 +29,8 @@
 83C20400 ,   // lbu  t0, 0(s1)
 6F008000 ,   // jal  x0, px_push
 93024000 ,   // addi t0, x0, 0x04        ( px_eof: EOT sentinel )
-1302C2FF ,   // addi tp, tp, -4          ( px_push )
-23205200 ,   // sw   t0, 0(tp)
+1301C1FF ,   // addi sp, sp, -4          ( px_push )
+23205100 ,   // sw   t0, 0(sp)
 ;
 
 // skipch  ( C: -- )      advance s1 one byte (discard), bounded by s2.
@@ -559,10 +562,10 @@ B7021000 ,   // lui  t0, 0x100              ( SiFive finisher 0x100000 )
 //        It emits at s3, the core's output cursor. (At compile time gp is
 //        not that: it is the library's heap pointer, as at run time.)
 :I lit
-63628205 ,   // bltu tp, s8, work        ( cstack has an item -> work; else abort )
+63628105 ,   // bltu sp, s8, work        ( cstack has an item -> work; else abort )
 abort        // cstack underflow (16-instr fragment)
-83220200 ,   // work: lw t0, 0(tp)       ( t0 = n )
-13024200 ,   // addi tp, tp, 4           ( pop cstack )
+83220100 ,   // work: lw t0, 0(sp)       ( t0 = n )
+13014100 ,   // addi sp, sp, 4           ( pop cstack )
 930F1000 ,   // addi t6, x0, 1
 939FBF00 ,   // slli t6, t6, 11          ( t6 = 0x800 )
 3383F201 ,   // add  t1, t0, t6          ( n + 0x800 )
