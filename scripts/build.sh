@@ -5,8 +5,9 @@ set -e
 # to the repository's root, from wherever this is run
 case $0 in */*) cd "${0%/*}/.." ;; *) cd .. ;; esac || exit 1
 
-# use rv32i with zicsr
-: "${CPU:=rv32,zicsr=true,m=false,a=false,f=false,d=false,c=false,\
+# use rv32i with zicsr, and physical memory protection (pmp), which the
+# guard pages of lib/base.fam1's init are made with
+: "${CPU:=rv32,zicsr=true,pmp=true,m=false,a=false,f=false,d=false,c=false,\
 zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
 zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 : "${MEM:=128M}"

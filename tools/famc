@@ -61,7 +61,7 @@ nl='
 IFS=$(printf ' \t\n\r\013\014x'); IFS=${IFS%x}
 
 : "${MEM:=128M}"
-: "${CPU:=rv32,zicsr=true,m=false,a=false,f=false,d=false,c=false,\
+: "${CPU:=rv32,zicsr=true,pmp=true,m=false,a=false,f=false,d=false,c=false,\
 zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
 zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 
