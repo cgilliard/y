@@ -1,0 +1,2 @@
+fam: no device tree: a1 must point to one when the program starts
+exit 1

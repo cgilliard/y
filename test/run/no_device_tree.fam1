@@ -1,0 +1,4 @@
+use base::*;
+use mem::*;
+// li a1, 0 before init
+93050000 , init 41 lit putc bye

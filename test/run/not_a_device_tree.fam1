@@ -1,0 +1,4 @@
+use base::*;
+use mem::*;
+// a1 = 0x80000000, the program itself: li a1,1 ; slli a1,a1,31
+93051000 , 9395F501 , init 41 lit putc bye

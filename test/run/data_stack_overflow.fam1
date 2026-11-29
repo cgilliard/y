@@ -1,0 +1,4 @@
+use base::*;
+use mem::*;
+// pushes for ever: addi sp,sp,-4 ; sw x0,0(sp) ; j -8
+init 1301C1FF , 23200100 , 6FF09FFF , bye

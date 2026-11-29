@@ -1,0 +1,2 @@
+fam: trap 00000002 at 800006B8, address FFFFFFFF
+exit 1

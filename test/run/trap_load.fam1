@@ -1,0 +1,4 @@
+use base::*;
+use mem::*;
+// lw x0, 0(x0): a load from where there is no memory
+init 03200000 , bye

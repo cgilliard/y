@@ -1,0 +1,8 @@
+use base::*;
+use mem::*;
+// the heap: what is written is read back, and what is asked for is made
+// up to whole cells (5 bytes, then 1: the second is 8 on from the first)
+init
+41 lit 10 lit alloc pokekeep peek putc
+5 lit alloc 1 lit alloc rminus digit
+0A lit putc bye

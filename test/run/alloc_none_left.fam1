@@ -1,0 +1,4 @@
+use base::*;
+use mem::*;
+// more than a machine of 128M has: 112 MiB is there, 16 MiB more is not
+init 7000000 lit alloc drop 41 lit putc 1000000 lit alloc drop 42 lit putc bye

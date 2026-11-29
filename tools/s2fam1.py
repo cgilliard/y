@@ -42,6 +42,11 @@
 # In a `:M` definition no comment may have a `;` standing alone, for there
 # the first one ends the body; that is refused here.
 #
+# A file NAME.part.S is the source of only some of the definitions of
+# NAME.fam1, the rest of which is kept by hand (lib/base.fam1 is).  --all
+# leaves those alone: what such a file gives is put into the .fam1 by hand.
+# --check says whether every definition it gives is in the .fam1 as given.
+#
 # Usage:
 #   s2fam1.py lib/use.S -o lib/use.fam1           convert one file
 #   s2fam1.py lib/use.S                          the same, to standard output
@@ -67,9 +72,20 @@ def every(check):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     bad = 0
     for inp in sorted(glob.glob(os.path.join(root, "lib", "**", "*.S"), recursive=True)):
-        out = inp[:-2] + ".fam1"
+        part = inp.endswith(".part.S")
+        out = (inp[:-7] if part else inp[:-2]) + ".fam1"
         name = os.path.relpath(out, root)
         text = convert(inp)
+        if part:
+            if not check: continue
+            # its definitions: each from the line that begins it to its `;`
+            have = open(out).read() if os.path.isfile(out) else ""
+            defs = re.findall(r"^:[MI]? .*?^;$", text, re.M | re.S)
+            same = bool(defs) and all("\n" + d + "\n" in have for d in defs)
+            print(name, f"has what {os.path.basename(inp)} gives" if same
+                  else f"DIFFERS from what {os.path.basename(inp)} gives")
+            bad += not same
+            continue
         if not check:
             open(out, "w").write(text); print("wrote", name); continue
         same = os.path.isfile(out) and open(out).read() == text

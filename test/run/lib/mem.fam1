@@ -1,0 +1,50 @@
+// Words for the tests in this directory to look at memory with.
+// (Made from mem.S, which is not kept, by tools/s2fam1.py.)
+: poke
+83220100 ,   // lw   t0, 0(sp)              ( ( byte addr -- ) )
+03234100 ,   // lw   t1, 4(sp)
+13018100 ,   // addi sp, sp, 8
+23806200 ,   // sb   t1, 0(t0)
+;
+: peek
+83220100 ,   // lw   t0, 0(sp)              ( ( addr -- byte ) )
+83C20200 ,   // lbu  t0, 0(t0)
+23205100 ,   // sw   t0, 0(sp)
+;
+: dup
+83220100 ,   // lw   t0, 0(sp)
+1301C1FF ,   // addi sp, sp, -4
+23205100 ,   // sw   t0, 0(sp)
+;
+: drop
+13014100 ,   // addi sp, sp, 4
+;
+: minus
+83220100 ,   // lw   t0, 0(sp)              ( ( a b -- a-b ) )
+03234100 ,   // lw   t1, 4(sp)
+13014100 ,   // addi sp, sp, 4
+33035340 ,   // sub  t1, t1, t0
+23206100 ,   // sw   t1, 0(sp)
+;
+: digit
+83220100 ,   // lw   t0, 0(sp)              ( ( n -- ) write n, 0 to 9 )
+93820203 ,   // addi t0, t0, 0x30
+37030010 ,   // lui  t1, 0x10000
+23005300 ,   // sb   t0, 0(t1)
+13014100 ,   // addi sp, sp, 4
+;
+: pokekeep
+83220100 ,   // lw   t0, 0(sp)              ( ( byte addr -- addr ) )
+03234100 ,   // lw   t1, 4(sp)
+13014100 ,   // addi sp, sp, 4
+23806200 ,   // sb   t1, 0(t0)
+23205100 ,   // sw   t0, 0(sp)
+;
+: rminus
+83220100 ,   // lw   t0, 0(sp)              ( ( a b -- b-a ) )
+03234100 ,   // lw   t1, 4(sp)
+13014100 ,   // addi sp, sp, 4
+33836240 ,   // sub  t1, t0, t1
+23206100 ,   // sw   t1, 0(sp)
+;
+use base::*;

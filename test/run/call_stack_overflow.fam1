@@ -1,0 +1,5 @@
+use base::*;
+use mem::*;
+// a word that calls itself for ever
+: down down ;
+init down bye

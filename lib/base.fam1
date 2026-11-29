@@ -68,28 +68,486 @@ B7021000 ,   // lui  t0, 0x100           ( SiFive finisher 0x100000 )
 6F000000 ,   // jal  x0, ca3             ( spin until QEMU exits )
 ;
 
-// init  ( -- )   RUNTIME: set up the return-id (RID) stack used by
-//        every `:`-word call, the bump allocator, and the data stack.
+// init  ( -- )   RUNTIME: set up what a program runs with.  It must run
+//        first, before any `:`-word call, and with a1 as it was when the
+//        program started.
+//
+//        Low in memory, from the end of the program (where gp starts):
 //          s10 = gp             RID-stack floor / overflow bound
-//          s11 = gp + 0x1000    RID-stack top (1024 entries, grows DOWN)
-//          gp  = gp + 0x1000    heap base — first free byte ABOVE the
-//                               RID stack (bump-allocate upward from here)
-//          sp  = gp + 64 MiB    data-stack top (grows DOWN toward the heap;
-//                               64 MiB of headroom shared between the two)
-//        runtime fragment; must run before any `:`-word call.
+//          s11 = gp + 0x1000    RID-stack top (1024 entries, grows DOWN):
+//                               the return-id stack of every `:`-word call
+//                               then 16 KiB of variable cells
+//          gp  = gp + 0x5000    heap base -- first free byte, to bump-
+//                               allocate upward from: see `alloc`
+//        High in memory, from its top down:
+//          s8                   loop-control stack top (64 KiB, grows DOWN)
+//                               a guard page
+//          sp                   data-stack top (4 MiB, grows DOWN)
+//                               a guard page, which is where the heap ends
+//        How much memory there is, init reads from the device tree that a1
+//        points to when a program starts (the property `reg` of its node
+//        `memory`).  So a machine with more memory gives a larger heap,
+//        with nothing to change here.  The top is the memory's end, or the
+//        device tree itself if that is in the memory.  The data stack's
+//        size is the one number to change for another: it is marked below.
+//
+//        The guard pages can be neither read nor written (by physical
+//        memory protection, entries 0 and 1; a CPU without it has no guard
+//        pages, and nothing says so).  So a data stack that grows past its
+//        4 MiB, or is popped when it is empty, traps.
+//
+//        init also sets the trap handler, so that a program that goes wrong
+//        says so and exits with 1, where it would hang:
+//            fam: call stack overflow at XXXXXXXX
+//                a call when the RID stack is full (its 1024 calls deep)
+//            fam: data stack overflow at XXXXXXXX
+//            fam: data stack underflow at XXXXXXXX
+//                a load or store in a guard page (underflow may also be the
+//                loop-control stack, grown down into the page)
+//            fam: out of memory at XXXXXXXX
+//                `alloc`, when the heap has not that many bytes left
+//            fam: trap CCCCCCCC at XXXXXXXX, address AAAAAAAA
+//                any other trap, C being the cause (mcause: 2 an illegal
+//                instruction, 5 or 7 a load or store where there is no
+//                memory, ...) and A the address at fault
+//        X is where in the program it happened.  And init itself stops, with
+//        exit code 1, if it cannot do its work:
+//            fam: no device tree: a1 must point to one when the program starts
+//            fam: the device tree does not say what memory there is
+//            fam: not enough memory
+//
+//        The last two variable cells are init's own, for `alloc` and the
+//        trap handler: at heap base - 4 the heap's limit (the lower guard
+//        page), at heap base - 8 the data-stack top (the upper one).
+//
+//        It needs a CPU with the CSR instructions (Zicsr).  The handler and
+//        the messages are in the program, where init is, and init jumps
+//        over them.  runtime fragment.
 :M init
-138D0100 ,   // addi s10, gp, 0          ( s10 = gp = RID floor / region base )
-B7120000 ,   // lui  t0, 0x1             ( t0 = 0x1000 )
-B38D5100 ,   // add  s11, gp, t0         ( s11 = gp + 0x1000 = RID top )
+//        The trap handler first: from here on a trap comes to `trap`, below.
+97020000 ,   // LA   t0, trap
+9382C232 ,   //   +
+73905230 ,   // csrw mtvec, t0
+138D0100 ,   // addi s10, gp, 0             ( s10 = gp = RID floor / region base )
+B7120000 ,   // lui  t0, 0x1                ( t0 = 0x1000 )
+B38D5100 ,   // add  s11, gp, t0            ( s11 = gp + 0x1000 = RID top )
 //        Variable region: 16 KiB (4096 cells) at [s10+0x1000, s10+0x5000), i.e.
 //        right after the RID stack. VARBASE = s10 + 0x1000. The `variable` word
-//        hands out fixed cells here, so they live in DATA (not code).
-B7520000 ,   // lui  t0, 0x5             ( t0 = 0x5000 = 0x1000 RID + 0x4000 vars )
-B3815100 ,   // add  gp,  gp, t0         ( gp += 0x5000 = heap base, above RID+vars )
-B7020004 ,   // lui  t0, 0x4000          ( t0 = 0x04000000 = 64 MiB )
-33815100 ,   // add  sp,  gp, t0         ( sp = gp + 64 MiB = data-stack top )
-B7020100 ,   // lui  t0, 0x10            ( t0 = 0x10000 = 64 KiB )
-330C5100 ,   // add  s8, sp, t0          ( s8 = loop-control stack top, grows down )
+//        hands out fixed cells here, so they live in DATA (not code).  Its last
+//        two cells are init's own: see above.
+B7520000 ,   // lui  t0, 0x5                ( t0 = 0x5000 = 0x1000 RID + 0x4000 vars )
+B3815100 ,   // add  gp,  gp, t0            ( gp += 0x5000 = heap base, above RID+vars )
+
+//        The device tree, which a1 points to, says how much memory there is.
+//        Its numbers are 4 bytes, the highest first.  It begins with 0xD00DFEED
+//        and has at 8 where its structure is and at 12 where its strings are.
+97030000 ,   // LA   t2, m_no_tree
+9383734B ,   //   +
+63800538 ,   // beq  a1, x0, trap_next      ( no a1: say so, and exit )
+13F33500 ,   // andi t1, a1, 3
+631C0336 ,   // bne  t1, x0, trap_next      ( not at a word: not a device tree )
+03A30500 ,   // lw   t1, 0(a1)
+371EFEED ,   // lui  t3, 0xEDFE1
+130E0EDD ,   // addi t3, t3, -0x230         ( 0xD00DFEED, as lw reads it )
+6314C337 ,   // bne  t1, t3, trap_next      ( not a device tree )
+03CE8500 ,   // BE   t3, 8, a1
+131E8E00 ,   //   +
+83C29500 ,   //   +
+336E5E00 ,   //   +
+131E8E00 ,   //   +
+83C2A500 ,   //   +
+336E5E00 ,   //   +
+131E8E00 ,   //   +
+83C2B500 ,   //   +
+336E5E00 ,   //   +
+338EC501 ,   // add  t3, a1, t3             ( t3 = where we are in the structure )
+83CEC500 ,   // BE   t4, 12, a1
+939E8E00 ,   //   +
+83C2D500 ,   //   +
+B3EE5E00 ,   //   +
+939E8E00 ,   //   +
+83C2E500 ,   //   +
+B3EE5E00 ,   //   +
+939E8E00 ,   //   +
+83C2F500 ,   //   +
+B3EE5E00 ,   //   +
+B38ED501 ,   // add  t4, a1, t4             ( t4 = the strings )
+130F0000 ,   // addi t5, x0, 0              ( t5 = how deep in nodes: the root is 1 )
+930F0000 ,   // addi t6, x0, 0              ( t6 = 1 inside the node `memory` )
+97030000 ,   // LA   t2, m_no_memory        ( (what to say if it is not found) )
+93836347 ,   //   +
+//        The structure is words: 1 and a name, a node begins; 2, it ends; 3, a
+//        length, a name's place in the strings, and so many bytes, a property;
+//        4, nothing; 9, the end.  Names and properties are padded to 4 bytes.
+//        Wanted: the property `reg` of the node `memory` (or `memory@...`)
+//        that is in the root.
+// tree_next:
+03230E00 ,   // lw   t1, 0(t3)              ( (1 is 0x01000000 as lw reads it) )
+130E4E00 ,   // addi t3, t3, 4
+37060001 ,   // lui  a2, 0x1000
+6300C302 ,   // beq  t1, a2, tree_node
+37060002 ,   // lui  a2, 0x2000
+630AC306 ,   // beq  t1, a2, tree_node_end
+37060003 ,   // lui  a2, 0x3000
+6300C308 ,   // beq  t1, a2, tree_prop
+37060004 ,   // lui  a2, 0x4000
+E30EC3FC ,   // beq  t1, a2, tree_next
+6F00402D ,   // jal  x0, trap_next          ( the end, or not a device tree )
+// tree_node:
+130F1F00 ,   // addi t5, t5, 1
+13062000 ,   // addi a2, x0, 2
+631ECF02 ,   // bne  t5, a2, tree_name      ( not in the root )
+17060000 ,   // LA   a2, s_memory           ( is its name `memory`? )
+13068635 ,   //   +
+93060E00 ,   // addi a3, t3, 0
+// tree_memory:
+03470600 ,   // lbu  a4, 0(a2)
+83C70600 ,   // lbu  a5, 0(a3)
+630A0700 ,   // beq  a4, x0, tree_memory_end
+13061600 ,   // addi a2, a2, 1
+93861600 ,   // addi a3, a3, 1
+E306F7FE ,   // beq  a4, a5, tree_memory
+6F004001 ,   // jal  x0, tree_name
+// tree_memory_end:
+63860700 ,   // beq  a5, x0, tree_is_memory ( `memory` )
+13070004 ,   // addi a4, x0, 0x40
+6394E700 ,   // bne  a5, a4, tree_name      ( `memory@...` )
+// tree_is_memory:
+930F1000 ,   // addi t6, x0, 1
+// tree_name:
+03430E00 ,   // lbu  t1, 0(t3)              ( past the name and its 0, )
+130E1E00 ,   // addi t3, t3, 1
+E31C03FE ,   // bne  t1, x0, tree_name
+130E3E00 ,   // addi t3, t3, 3
+137ECEFF ,   // andi t3, t3, -4             ( to the next word )
+6FF0DFF7 ,   // jal  x0, tree_next
+// tree_node_end:
+13062000 ,   // addi a2, x0, 2
+6314CF00 ,   // bne  t5, a2, tree_up
+930F0000 ,   // addi t6, x0, 0              ( a node in the root ends )
+// tree_up:
+130FFFFF ,   // addi t5, t5, -1
+6FF09FF6 ,   // jal  x0, tree_next
+// tree_prop:
+03460E00 ,   // BE   a2, 0, t3              ( a2 = its length )
+13168600 ,   //   +
+83421E00 ,   //   +
+33665600 ,   //   +
+13168600 ,   //   +
+83422E00 ,   //   +
+33665600 ,   //   +
+13168600 ,   //   +
+83423E00 ,   //   +
+33665600 ,   //   +
+83464E00 ,   // BE   a3, 4, t3
+93968600 ,   //   +
+83425E00 ,   //   +
+B3E65600 ,   //   +
+93968600 ,   //   +
+83426E00 ,   //   +
+B3E65600 ,   //   +
+93968600 ,   //   +
+83427E00 ,   //   +
+B3E65600 ,   //   +
+B386DE00 ,   // add  a3, t4, a3             ( a3 = its name )
+130E8E00 ,   // addi t3, t3, 8              ( t3 = its bytes )
+638C0F02 ,   // beq  t6, x0, tree_prop_end  ( not in `memory` )
+13072000 ,   // addi a4, x0, 2
+6318EF02 ,   // bne  t5, a4, tree_prop_end  ( in a node inside it )
+03C70600 ,   // lbu  a4, 0(a3)
+93072007 ,   // addi a5, x0, 0x72
+6312F702 ,   // bne  a4, a5, tree_prop_end  ( r )
+03C71600 ,   // lbu  a4, 1(a3)
+93075006 ,   // addi a5, x0, 0x65
+631CF700 ,   // bne  a4, a5, tree_prop_end  ( e )
+03C72600 ,   // lbu  a4, 2(a3)
+93077006 ,   // addi a5, x0, 0x67
+6316F700 ,   // bne  a4, a5, tree_prop_end  ( g )
+03C73600 ,   // lbu  a4, 3(a3)
+630A0700 ,   // beq  a4, x0, tree_reg
+// tree_prop_end:
+330ECE00 ,   // add  t3, t3, a2
+130E3E00 ,   // addi t3, t3, 3
+137ECEFF ,   // andi t3, t3, -4
+6FF09FEC ,   // jal  x0, tree_next
+//        reg is where the memory starts and how much there is: each one
+//        number (8 bytes in all) or two, of which the first is the high half
+//        and is taken to be 0 (16 bytes in all).
+// tree_reg:
+13070001 ,   // addi a4, x0, 16
+6300E606 ,   // beq  a2, a4, tree_reg_16
+13078000 ,   // addi a4, x0, 8
+631AE61A ,   // bne  a2, a4, trap_next      ( neither: not understood )
+03470E00 ,   // BE   a4, 0, t3
+13178700 ,   //   +
+83421E00 ,   //   +
+33675700 ,   //   +
+13178700 ,   //   +
+83422E00 ,   //   +
+33675700 ,   //   +
+13178700 ,   //   +
+83423E00 ,   //   +
+33675700 ,   //   +
+83474E00 ,   // BE   a5, 4, t3
+93978700 ,   //   +
+83425E00 ,   //   +
+B3E75700 ,   //   +
+93978700 ,   //   +
+83426E00 ,   //   +
+B3E75700 ,   //   +
+93978700 ,   //   +
+83427E00 ,   //   +
+B3E75700 ,   //   +
+6F004005 ,   // jal  x0, tree_end
+// tree_reg_16:
+03474E00 ,   // BE   a4, 4, t3
+13178700 ,   //   +
+83425E00 ,   //   +
+33675700 ,   //   +
+13178700 ,   //   +
+83426E00 ,   //   +
+33675700 ,   //   +
+13178700 ,   //   +
+83427E00 ,   //   +
+33675700 ,   //   +
+8347CE00 ,   // BE   a5, 12, t3
+93978700 ,   //   +
+8342DE00 ,   //   +
+B3E75700 ,   //   +
+93978700 ,   //   +
+8342EE00 ,   //   +
+B3E75700 ,   //   +
+93978700 ,   //   +
+8342FE00 ,   //   +
+B3E75700 ,   //   +
+// tree_end:
+3307F700 ,   // add  a4, a4, a5             ( a4 = the memory's end )
+
+//        From the top down: the loop-control stack, a guard page, the data
+//        stack, a guard page, and the heap up to there.  The top is the
+//        memory's end -- or the device tree, if that is in the memory (it is
+//        then near its end, and must not be written over).
+63F4E500 ,   // bgeu a1, a4, top_set
+13870500 ,   // addi a4, a1, 0
+// top_set:
+1357C700 ,   // srli a4, a4, 12
+1317C700 ,   // slli a4, a4, 12             ( a whole number of pages )
+130C0700 ,   // addi s8, a4, 0              ( s8 = loop-control stack top, grows down )
+B7020100 ,   // lui  t0, 0x10               ( 64 KiB of it )
+33075740 ,   // sub  a4, a4, t0
+B7120000 ,   // lui  t0, 0x1                ( the guard page above the data stack )
+33075740 ,   // sub  a4, a4, t0
+13010700 ,   // addi sp, a4, 0              ( sp = data-stack top, grows down )
+B7024000 ,   // lui  t0, 0x400              ( THE DATA STACK'S SIZE: 4 MiB )
+B3075740 ,   // sub  a5, a4, t0
+B7120000 ,   // lui  t0, 0x1                ( the guard page below it )
+B3875740 ,   // sub  a5, a5, t0             ( a5 = that page = the heap's limit )
+97030000 ,   // LA   t2, m_no_room
+9383A327 ,   //   +
+63F4F10C ,   // bgeu gp, a5, trap_next      ( no room for a heap at all )
+23AEF1FE ,   // sw   a5, -4(gp)             ( the two cells: the heap's limit, )
+23ACE1FE ,   // sw   a4, -8(gp)             ( and the data-stack top )
+
+//        The guard pages: no reading or writing them, by physical memory
+//        protection -- entries 0 and 1, each a page (NAPOT), locked so that
+//        they hold for machine mode.  A CPU without it traps here, and that
+//        trap is sent to guard_end: no guard pages then.
+97020000 ,   // LA   t0, guard_end
+93820203 ,   //   +
+73905230 ,   // csrw mtvec, t0
+13D32700 ,   // srli t1, a5, 2
+1363F31F ,   // ori  t1, t1, 0x1FF
+7310033B ,   // csrw pmpaddr0, t1
+13532700 ,   // srli t1, a4, 2
+1363F31F ,   // ori  t1, t1, 0x1FF
+7310133B ,   // csrw pmpaddr1, t1
+37A30000 ,   // lui  t1, 0xA
+13038389 ,   // addi t1, t1, -0x768         ( 0x9898: locked, NAPOT, no access; twice )
+7310033A ,   // csrw pmpcfg0, t1
+// guard_end:
+97020000 ,   // LA   t0, trap
+93820201 ,   //   +
+73905230 ,   // csrw mtvec, t0
+6F004024 ,   // jal  x0, init_end
+
+//        trap: say what happened and where, and exit with 1.  In a message a
+//        byte of value 1 stands for mepc, 2 for mcause and 3 for mtval, each
+//        written as 8 hex digits.  (init comes to trap_next too, with a
+//        message of its own in t2.)
+// trap:
+73232034 ,   // csrr t1, mcause
+97030000 ,   // LA   t2, m_overflow
+93833311 ,   //   +
+130E3000 ,   // addi t3, x0, 3
+6306C307 ,   // beq  t1, t3, trap_next      ( ebreak: a call, the RID stack full )
+97030000 ,   // LA   t2, m_memory
+93832312 ,   //   +
+130EB000 ,   // addi t3, x0, 11
+630EC305 ,   // beq  t1, t3, trap_next      ( ecall: alloc, the heap full )
+97030000 ,   // LA   t2, m_trap
+9383A316 ,   //   +
+130E5000 ,   // addi t3, x0, 5
+6306C301 ,   // beq  t1, t3, trap_guard     ( a load, )
+130E7000 ,   // addi t3, x0, 7
+6312C305 ,   // bne  t1, t3, trap_next      ( or a store, where it may not be: )
+// trap_guard:
+375E0000 ,   // lui  t3, 0x5
+330ECD01 ,   // add  t3, s10, t3            ( the two cells are below the heap base )
+F32E3034 ,   // csrr t4, mtval
+B71F0000 ,   // lui  t6, 0x1
+032FCEFF ,   // lw   t5, -4(t3)
+63060F02 ,   // beq  t5, x0, trap_next      ( (init has not set the cells yet) )
+338FEE41 ,   // sub  t5, t4, t5
+6378FF01 ,   // bgeu t5, t6, trap_guard_above
+97030000 ,   // LA   t2, m_stack_over       ( in the page below the data stack )
+9383330F ,   //   +
+6F008001 ,   // jal  x0, trap_next
+// trap_guard_above:
+032F8EFF ,   // lw   t5, -8(t3)
+338FEE41 ,   // sub  t5, t4, t5
+6376FF01 ,   // bgeu t5, t6, trap_next
+97030000 ,   // LA   t2, m_stack_under      ( in the page above it )
+9383A30F ,   //   +
+// trap_next:
+B7020010 ,   // lui  t0, 0x10000            ( UART base 0x10000000 )
+03CE0300 ,   // lbu  t3, 0(t2)              ( the message's next byte )
+93831300 ,   // addi t2, t2, 1
+630A0E06 ,   // beq  t3, x0, trap_exit
+930E4000 ,   // addi t4, x0, 4
+637CDE05 ,   // bgeu t3, t4, trap_put       ( a byte to write as it is )
+732F1034 ,   // csrr t5, mepc
+130EFEFF ,   // addi t3, t3, -1
+630A0E00 ,   // beq  t3, x0, trap_hex       ( 1: where the trap was )
+732F2034 ,   // csrr t5, mcause
+130EFEFF ,   // addi t3, t3, -1
+63040E00 ,   // beq  t3, x0, trap_hex       ( 2: what kind it was )
+732F3034 ,   // csrr t5, mtval              ( 3: the address or instruction at fault )
+// trap_hex:
+930F8000 ,   // addi t6, x0, 8              ( 8 hex digits, the highest first )
+// trap_digit:
+135ECF01 ,   // srli t3, t5, 28
+131F4F00 ,   // slli t5, t5, 4
+930EA000 ,   // addi t4, x0, 10
+6364DE01 ,   // bltu t3, t4, trap_09
+130E7E00 ,   // addi t3, t3, 7              ( A-F )
+// trap_09:
+130E0E03 ,   // addi t3, t3, 0x30
+// trap_wait:
+83CE5200 ,   // lbu  t4, 5(t0)              ( LSR )
+93FE0E02 ,   // andi t4, t4, 0x20           ( THR-empty bit )
+E38C0EFE ,   // beq  t4, x0, trap_wait
+2380C201 ,   // sb   t3, 0(t0)
+938FFFFF ,   // addi t6, t6, -1
+E39A0FFC ,   // bne  t6, x0, trap_digit
+6FF09FF9 ,   // jal  x0, trap_next
+// trap_put:
+83CE5200 ,   // lbu  t4, 5(t0)
+93FE0E02 ,   // andi t4, t4, 0x20
+E38C0EFE ,   // beq  t4, x0, trap_put
+2380C201 ,   // sb   t3, 0(t0)
+6FF05FF8 ,   // jal  x0, trap_next
+// trap_exit:
+B7021000 ,   // lui  t0, 0x100              ( SiFive finisher 0x100000 )
+37330100 ,   // lui  t1, 0x13
+13033333 ,   // addi t1, t1, 0x333          ( 0x00013333 = FAIL -> exit 1 )
+23A06200 ,   // sw   t1, 0(t0)
+// trap_spin:
+6F000000 ,   // jal  x0, trap_spin          ( spin until QEMU exits )
+// s_memory:
+6D656D6F ,   // .asciz "memory"
+// m_overflow:
+// .asciz "fam: call stack overflow at \1\n"
+72790066 ,   //   +
+616D3A20 ,   //   +
+63616C6C ,   //   +
+20737461 ,   //   +
+636B206F ,   //   +
+76657266 ,   //   +
+6C6F7720 ,   //   +
+61742001 ,   //   +
+// m_memory:
+// .asciz "fam: out of memory at \1\n"
+0A006661 ,   //   +
+6D3A206F ,   //   +
+7574206F ,   //   +
+66206D65 ,   //   +
+6D6F7279 ,   //   +
+20617420 ,   //   +
+// m_stack_over:
+// .asciz "fam: data stack overflow at \1\n"
+010A0066 ,   //   +
+616D3A20 ,   //   +
+64617461 ,   //   +
+20737461 ,   //   +
+636B206F ,   //   +
+76657266 ,   //   +
+6C6F7720 ,   //   +
+61742001 ,   //   +
+// m_stack_under:
+// .asciz "fam: data stack underflow at \1\n"
+0A006661 ,   //   +
+6D3A2064 ,   //   +
+61746120 ,   //   +
+73746163 ,   //   +
+6B20756E ,   //   +
+64657266 ,   //   +
+6C6F7720 ,   //   +
+61742001 ,   //   +
+// m_trap:
+// .asciz "fam: trap \2 at \1, address \3\n"
+0A006661 ,   //   +
+6D3A2074 ,   //   +
+72617020 ,   //   +
+02206174 ,   //   +
+20012C20 ,   //   +
+61646472 ,   //   +
+65737320 ,   //   +
+// m_no_tree:
+// .asciz "fam: no device tree: a1 must point to one when the program starts\n"
+030A0066 ,   //   +
+616D3A20 ,   //   +
+6E6F2064 ,   //   +
+65766963 ,   //   +
+65207472 ,   //   +
+65653A20 ,   //   +
+6131206D ,   //   +
+75737420 ,   //   +
+706F696E ,   //   +
+7420746F ,   //   +
+206F6E65 ,   //   +
+20776865 ,   //   +
+6E207468 ,   //   +
+65207072 ,   //   +
+6F677261 ,   //   +
+6D207374 ,   //   +
+61727473 ,   //   +
+// m_no_memory:
+// .asciz "fam: the device tree does not say what memory there is\n"
+0A006661 ,   //   +
+6D3A2074 ,   //   +
+68652064 ,   //   +
+65766963 ,   //   +
+65207472 ,   //   +
+65652064 ,   //   +
+6F657320 ,   //   +
+6E6F7420 ,   //   +
+73617920 ,   //   +
+77686174 ,   //   +
+206D656D ,   //   +
+6F727920 ,   //   +
+74686572 ,   //   +
+65206973 ,   //   +
+// m_no_room:
+// .asciz "fam: not enough memory\n"
+0A006661 ,   //   +
+6D3A206E ,   //   +
+6F742065 ,   //   +
+6E6F7567 ,   //   +
+68206D65 ,   //   +
+6D6F7279 ,   //   +
+// .balign 4, 0
+0A000000 ,   //   +
+// init_end:
 ;
 
 // lit   ( C: n -- )   COMPILE-TIME: pop n from the cstack and EMIT code
@@ -148,3 +606,25 @@ E30C03FE ,   // beqz t1, -8              ( wait until ready )
 23806200 ,   // sb   t1, 0(t0)           ( write to UART )
 ;
 
+// alloc  ( n -- addr )   RUNTIME: n bytes of the heap, which are at addr.
+//        The heap is from where init left gp up to the guard page below
+//        the data stack; gp is moved up by n, made up to a whole number of
+//        cells.  Nothing is ever given back.  If the heap has not n bytes
+//        left the program stops: `fam: out of memory at XXXXXXXX`, exit
+//        code 1.  a `:` word (called, not inlined).
+: alloc
+032E0100 ,   // lw   t3, 0(sp)              ( t3 = how many bytes are wanted )
+93023E00 ,   // addi t0, t3, 3
+93F2C2FF ,   // andi t0, t0, -4             ( t0 = that, as whole cells )
+63ECC201 ,   // bltu t0, t3, alloc_fail     ( more than there can be )
+37530000 ,   // lui  t1, 0x5
+33036D00 ,   // add  t1, s10, t1
+0323C3FF ,   // lw   t1, -4(t1)             ( the heap's limit: init's cell )
+B3033340 ,   // sub  t2, t1, gp             ( t2 = how many bytes are left )
+63F45300 ,   // bgeu t2, t0, alloc_ok
+// alloc_fail:
+73000000 ,   // ecall                       ( the trap handler: out of memory )
+// alloc_ok:
+23203100 ,   // sw   gp, 0(sp)              ( where they are )
+B3815100 ,   // add  gp, gp, t0
+;

@@ -1,0 +1,4 @@
+use base::*;
+use mem::*;
+// a program that only writes
+init 4F lit putc 4B lit putc 0A lit putc bye
