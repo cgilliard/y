@@ -1,0 +1,2 @@
+test/tokens/err_comment.fam:1:1: error: unterminated comment
+exit 1

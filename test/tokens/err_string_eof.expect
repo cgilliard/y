@@ -1,0 +1,2 @@
+test/tokens/err_string_eof.fam:1:1: error: unterminated string
+exit 1

@@ -1,0 +1,2 @@
+test/tokens/err_dollar.fam:1:1: error: expected a name after '$'
+exit 1

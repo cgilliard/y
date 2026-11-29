@@ -1,0 +1,6 @@
+1:1 ident a
+4:4 ident b
+5:2 ident c
+5:5 ident d
+6:2 ident e
+exit 0

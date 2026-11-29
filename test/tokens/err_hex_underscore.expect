@@ -1,0 +1,2 @@
+test/tokens/err_hex_underscore.fam:1:1: error: expected hex digits after '0x'
+exit 1

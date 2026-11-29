@@ -1,0 +1,4 @@
+1:1 ident a
+4:4 ident b
+test/tokens/err_dollar_digit.fam:4:6: error: expected a name after '$'
+exit 1

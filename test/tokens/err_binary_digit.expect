@@ -1,0 +1,2 @@
+test/tokens/err_binary_digit.fam:1:5: error: invalid digit '2' in a binary number
+exit 1

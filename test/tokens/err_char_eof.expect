@@ -1,0 +1,4 @@
+1:1 ident c
+1:3 punct =
+test/tokens/err_char_eof.fam:1:5: error: unterminated character
+exit 1

@@ -1,0 +1,957 @@
+// famfile  ( C: -- )   COMPILE-TIME: the macro core.  It reads a .fam file,
+//        the macro language of doc/macro-core.md, where the fam core would
+//        read low-level fam.
+//
+//        tools/famc puts a line before a .fam file in the input:
+//            famfile M LENGTH NAME
+//        M is one letter, what to do with the file; LENGTH is how many
+//        bytes it has, in decimal; NAME is the file's name, for messages,
+//        and is the rest of the line.  The file's LENGTH bytes come after
+//        the line's end.  This word reads them all, and leaves the source
+//        cursor (s1) just past them.
+//
+//        What it can do so far is M = t: write the file's tokens, one a
+//        line, and end the compiler with exit code 0:
+//            LINE:COLUMN KIND TEXT
+//        where KIND is ident, number, string, char, punct or param, and
+//        TEXT is the token as it is written.  (That is `tools/famc
+//        --tokens`.)
+//
+//        What is wrong in the file is reported, the first thing only, as
+//            NAME:LINE:COLUMN: error: MESSAGE
+//        and ends the compiler with exit code 1.  Lines and columns count
+//        from 1, and a column is a byte.
+//
+//        An :I word.  It clobbers t0-t6 and a0-a7.  While it reads:
+//            a7 = the UART                  a6 = the file's name (ends at LF)
+//            a5 = the file's first byte     a4 = just past its last
+//            a3 = the next byte to read     a2 = where the token began
+//        There is no jalr here, as nowhere in fam: the one piece of code
+//        that is come back from, print_pos, is told where to go next in t6.
+//
+//        This is written in lib/macro.S; tools/s2fam1.py makes
+//        lib/macro.fam1 from it.
+
+// LA reg, label -- reg = the address of label, wherever this code is.
+// .macro LA reg, label
+// _la\@:
+// .equ    _la_off\@, (\label - _la\@)
+// auipc   \reg, %hi(_la_off\@)
+// addi    \reg, \reg, %lo(_la_off\@)
+// .endm
+
+// PUTC reg -- write the byte in reg to the UART.  Clobbers a1.
+// .macro PUTC reg
+// _pc\@:
+// lbu     a1, 5(a7)                   # LSR
+// andi    a1, a1, 0x20                # THR-empty bit
+// beqz    a1, _pc\@
+// sb      \reg, 0(a7)
+// .endm
+
+// PUTS -- write the bytes at t5, up to a 0.  Clobbers t0, t5, a1.
+// .macro PUTS
+// _ps\@:
+// lbu     t0, 0(t5)
+// beqz    t0, _ps_end\@
+// PUTC    t0
+// addi    t5, t5, 1
+// j       _ps\@
+// _ps_end\@:
+// .endm
+
+// ERROR message, where -- report the message, at the byte the register
+// `where` points to, and stop.  A byte of value 1 in the message is
+// replaced by the byte in t1.
+// .macro ERROR message, where
+// mv      t2, \where
+// LA      t0, \message
+// j       error
+// .endm
+
+// IS_NAME reg, yes -- go to `yes` if the byte in reg can be in a name: a
+// letter, a digit or _.  Clobbers t1, t2.
+// .macro IS_NAME reg, yes
+// ori     t1, \reg, 0x20              # a letter, either case, is now a-z
+// addi    t1, t1, -'a'
+// li      t2, 26
+// bltu    t1, t2, \yes
+// addi    t1, \reg, -'0'
+// li      t2, 10
+// bltu    t1, t2, \yes
+// li      t1, '_'
+// beq     \reg, t1, \yes
+// .endm
+
+// IS_NAME_START reg, yes -- the same, less the digits: what a name starts with.
+// .macro IS_NAME_START reg, yes
+// ori     t1, \reg, 0x20
+// addi    t1, t1, -'a'
+// li      t2, 26
+// bltu    t1, t2, \yes
+// li      t1, '_'
+// beq     \reg, t1, \yes
+// .endm
+
+:I famfile
+// famfile:
+B7080010 ,   // lui  a7, 0x10000            ( UART base 0x10000000 )
+
+// The rest of the line: " M LENGTH NAME" and its LF.
+93823400 ,   // addi t0, s1, 3
+63F8227D ,   // bgeu t0, s2, bad_marker
+83C21400 ,   // lbu  t0, 1(s1)
+13034007 ,   // li   t1, 't'
+6392627C ,   // bne  t0, t1, bad_marker     ( only the tokens, so far )
+93863400 ,   // addi a3, s1, 3
+13070000 ,   // li   a4, 0                  ( the length, a digit at a time )
+// length:
+63FC267B ,   // bgeu a3, s2, bad_marker
+83C20600 ,   // lbu  t0, 0(a3)
+938202FD ,   // addi t0, t0, -'0'
+1303A000 ,   // li   t1, 10
+63FE6200 ,   // bgeu t0, t1, length_end
+13133700 ,   // slli t1, a4, 3
+13171700 ,   // slli a4, a4, 1
+33076700 ,   // add  a4, a4, t1             ( ten times it )
+33075700 ,   // add  a4, a4, t0
+93861600 ,   // addi a3, a3, 1
+6FF09FFD ,   // j    length
+// length_end:
+13881600 ,   // addi a6, a3, 1              ( the name, after the space )
+93060800 ,   // mv   a3, a6
+// name_end:
+63F22679 ,   // bgeu a3, s2, bad_marker
+83C20600 ,   // lbu  t0, 0(a3)
+93861600 ,   // addi a3, a3, 1
+1303A000 ,   // li   t1, '\n'
+E39862FE ,   // bne  t0, t1, name_end
+93870600 ,   // mv   a5, a3                 ( the file starts after the LF )
+3387E700 ,   // add  a4, a5, a4             ( and ends LENGTH bytes on )
+6364E976 ,   // bltu s2, a4, bad_marker     ( which the input must have )
+93040700 ,   // mv   s1, a4                 ( where the fam core reads on from )
+
+// next: the next token, after any whitespace and comments.
+// next:
+63FAE656 ,   // bgeu a3, a4, finish
+83C20600 ,   // lbu  t0, 0(a3)
+13030002 ,   // li   t1, ' '
+63826204 ,   // beq  t0, t1, skip
+1303A000 ,   // li   t1, '\n'
+638E6202 ,   // beq  t0, t1, skip
+13039000 ,   // li   t1, '\t'
+638A6202 ,   // beq  t0, t1, skip
+1303D000 ,   // li   t1, '\r'
+63866202 ,   // beq  t0, t1, skip
+13860600 ,   // mv   a2, a3                 ( a token, or a comment, starts here )
+1303F002 ,   // li   t1, '/'
+6394620A ,   // bne  t0, t1, token
+138E1600 ,   // addi t3, a3, 1
+6370EE0A ,   // bgeu t3, a4, token
+034E0E00 ,   // lbu  t3, 0(t3)
+630C6E00 ,   // beq  t3, t1, line_comment   ( // )
+1303A002 ,   // li   t1, '*'
+63046E02 ,   // beq  t3, t1, block_comment  ( /* )
+6F00C008 ,   // j    token
+// skip:
+93861600 ,   // addi a3, a3, 1
+6FF0DFFA ,   // j    next
+
+// A // comment: to the end of the line.
+// line_comment:
+93861600 ,   // addi a3, a3, 1
+63FCE650 ,   // bgeu a3, a4, finish
+83C20600 ,   // lbu  t0, 0(a3)
+1303A000 ,   // li   t1, '\n'
+E39862FE ,   // bne  t0, t1, line_comment
+6FF05FF9 ,   // j    next
+
+// A /* comment: to its */, those of the comments inside it not counting.
+// block_comment:
+130E0000 ,   // li   t3, 0                  ( t3 = how many are open )
+// block_open:
+130E1E00 ,   // addi t3, t3, 1
+93862600 ,   // addi a3, a3, 2
+// block_scan:
+93821600 ,   // addi t0, a3, 1
+63F4E204 ,   // bgeu t0, a4, block_unclosed ( not two bytes left )
+83C20600 ,   // lbu  t0, 0(a3)
+03C31600 ,   // lbu  t1, 1(a3)
+9303F002 ,   // li   t2, '/'
+63987200 ,   // bne  t0, t2, block_star
+9303A002 ,   // li   t2, '*'
+E30E73FC ,   // beq  t1, t2, block_open     ( /* )
+6F004002 ,   // j    block_other
+// block_star:
+9303A002 ,   // li   t2, '*'
+639E7200 ,   // bne  t0, t2, block_other
+9303F002 ,   // li   t2, '/'
+631A7300 ,   // bne  t1, t2, block_other
+93862600 ,   // addi a3, a3, 2              ( */ )
+130EFEFF ,   // addi t3, t3, -1
+E3120EFC ,   // bnez t3, block_scan
+6FF05FF4 ,   // j    next
+// block_other:
+93861600 ,   // addi a3, a3, 1
+6FF09FFB ,   // j    block_scan
+// block_unclosed:
+93030600 ,   // ERROR m_comment, a2
+97120000 ,   //   +
+9382B283 ,   //   +
+6F008056 ,   //   +
+
+// token: t0 = its first byte, which is at a3 and a2.
+// token:
+13E30202 ,   // IS_NAME_START t0, ident
+1303F3F9 ,   //   +
+9303A001 ,   //   +
+636A7308 ,   //   +
+1303F005 ,   //   +
+63866208 ,   //   +
+138302FD ,   // addi t1, t0, -'0'
+9303A000 ,   // li   t2, 10
+636C730E ,   // bltu t1, t2, number
+13032002 ,   // li   t1, '"'
+638A6226 ,   // beq  t0, t1, string
+13037002 ,   // li   t1, '\''
+638C622A ,   // beq  t0, t1, char
+13034002 ,   // li   t1, '$'
+6382620A ,   // beq  t0, t1, param
+
+// A punctuator: the first in the table, which has the longest first, that
+// is what the next bytes are.  An entry is its length and its bytes.
+170E0000 ,   // LA   t3, puncts
+130E4E6C ,   //   +
+// punct_try:
+834E0E00 ,   // lbu  t4, 0(t3)              ( t4 = this one's length )
+63820E04 ,   // beqz t4, punct_none         ( the table's end )
+338FD601 ,   // add  t5, a3, t4
+636AE703 ,   // bltu a4, t5, punct_no       ( the file has not that many bytes )
+130F0000 ,   // li   t5, 0                  ( t5 = how many bytes are the same )
+// punct_byte:
+3303EE01 ,   // add  t1, t3, t5
+03431300 ,   // lbu  t1, 1(t1)
+B383E601 ,   // add  t2, a3, t5
+83C30300 ,   // lbu  t2, 0(t2)
+631E7300 ,   // bne  t1, t2, punct_no
+130F1F00 ,   // addi t5, t5, 1
+E314DFFF ,   // bne  t5, t4, punct_byte
+B386D601 ,   // add  a3, a3, t4
+17050000 ,   // LA   a0, k_punct
+1305D575 ,   //   +
+6F00C038 ,   // j    emit
+// punct_no:
+130E4E00 ,   // addi t3, t3, 4
+6FF0DFFB ,   // j    punct_try
+// punct_none:
+13830200 ,   // mv   t1, t0
+93830600 ,   // ERROR m_character, a3
+97020000 ,   //   +
+93827275 ,   //   +
+6F00804C ,   //   +
+
+// An identifier.
+// ident:
+17050000 ,   // LA   a0, k_ident
+1305C571 ,   //   +
+// name_rest: the rest of a name, and that is the token, of the kind in a0.
+// name_rest:
+93861600 ,   // addi a3, a3, 1
+63F0E636 ,   // bgeu a3, a4, emit
+83C20600 ,   // lbu  t0, 0(a3)
+13E30202 ,   // IS_NAME t0, name_rest
+1303F3F9 ,   //   +
+9303A001 ,   //   +
+E36473FE ,   //   +
+138302FD ,   //   +
+9303A000 ,   //   +
+E36E73FC ,   //   +
+1303F005 ,   //   +
+E38A62FC ,   //   +
+6F004033 ,   // j    emit
+
+// A parameter: $ and a name.
+// param:
+93861600 ,   // addi a3, a3, 1
+63F4E602 ,   // bgeu a3, a4, param_bad
+83C20600 ,   // lbu  t0, 0(a3)
+17050000 ,   // LA   a0, k_param
+1305356F ,   //   +
+13E30202 ,   // IS_NAME_START t0, name_rest
+1303F3F9 ,   //   +
+9303A001 ,   //   +
+E36673FA ,   //   +
+1303F005 ,   //   +
+E38262FA ,   //   +
+// param_bad:
+93030600 ,   // ERROR m_dollar, a2
+97020000 ,   //   +
+9382527F ,   //   +
+6F000045 ,   //   +
+
+// A number: decimal, or hex after 0x, or binary after 0b; a _ may stand
+// between two digits; and a name right after it is its suffix.
+// number:
+17050000 ,   // LA   a0, k_number
+1305A56A ,   //   +
+13030003 ,   // li   t1, '0'
+63906202 ,   // bne  t0, t1, decimal
+138E1600 ,   // addi t3, a3, 1
+637CEE00 ,   // bgeu t3, a4, decimal
+034E0E00 ,   // lbu  t3, 0(t3)
+13038007 ,   // li   t1, 'x'
+63006E06 ,   // beq  t3, t1, hex
+13032006 ,   // li   t1, 'b'
+630E6E0C ,   // beq  t3, t1, binary
+// decimal:
+93861600 ,   // addi a3, a3, 1
+// decimal_next:
+63F2E62C ,   // bgeu a3, a4, emit
+83C20600 ,   // lbu  t0, 0(a3)
+138302FD ,   // addi t1, t0, -'0'
+9303A000 ,   // li   t2, 10
+E36673FE ,   // bltu t1, t2, decimal
+1303F005 ,   // li   t1, '_'
+639E6200 ,   // bne  t0, t1, suffix
+138E1600 ,   // addi t3, a3, 1              ( a _: is a digit after it? )
+637AEE00 ,   // bgeu t3, a4, suffix
+034E0E00 ,   // lbu  t3, 0(t3)
+130E0EFD ,   // addi t3, t3, -'0'
+63747E00 ,   // bgeu t3, t2, suffix
+6FF0DFFC ,   // j    decimal                ( yes: it is between two digits )
+// suffix: the number's digits are done, and t0 = the byte after them.
+// suffix:
+13E30202 ,   // IS_NAME_START t0, name_rest
+1303F3F9 ,   //   +
+9303A001 ,   //   +
+E36073F2 ,   //   +
+1303F005 ,   //   +
+E38C62F0 ,   //   +
+6F008027 ,   // j    emit
+
+// hex:
+93862600 ,   // addi a3, a3, 2
+63F8E606 ,   // bgeu a3, a4, hex_none
+83C20600 ,   // lbu  t0, 0(a3)
+930F0000 ,   // li   t6, 0                  ( t6 = 0: no digit yet )
+// hex_next:
+138302FD ,   // addi t1, t0, -'0'
+9303A000 ,   // li   t2, 10
+63647304 ,   // bltu t1, t2, hex_digit
+13E30202 ,   // ori  t1, t0, 0x20
+1303F3F9 ,   // addi t1, t1, -'a'
+93036000 ,   // li   t2, 6
+636C7302 ,   // bltu t1, t2, hex_digit
+63840F04 ,   // beqz t6, hex_none
+1303F005 ,   // li   t1, '_'
+E39862FA ,   // bne  t0, t1, suffix
+138E1600 ,   // addi t3, a3, 1              ( a _: is a hex digit after it? )
+E374EEFA ,   // bgeu t3, a4, suffix
+034E0E00 ,   // lbu  t3, 0(t3)
+13030EFD ,   // addi t1, t3, -'0'
+9303A000 ,   // li   t2, 10
+636A7300 ,   // bltu t1, t2, hex_digit
+13630E02 ,   // ori  t1, t3, 0x20
+1303F3F9 ,   // addi t1, t1, -'a'
+93036000 ,   // li   t2, 6
+E37473F8 ,   // bgeu t1, t2, suffix
+// hex_digit:
+930F1000 ,   // li   t6, 1
+93861600 ,   // addi a3, a3, 1
+63F6E620 ,   // bgeu a3, a4, emit
+83C20600 ,   // lbu  t0, 0(a3)
+6FF01FFA ,   // j    hex_next
+// hex_none:
+93030600 ,   // ERROR m_hex, a2
+97020000 ,   //   +
+9382B268 ,   //   +
+6F00C034 ,   //   +
+
+// binary:
+93862600 ,   // addi a3, a3, 2
+63FCE604 ,   // bgeu a3, a4, binary_none
+83C20600 ,   // lbu  t0, 0(a3)
+930F0000 ,   // li   t6, 0                  ( t6 = 0: no digit yet )
+// binary_next:
+138302FD ,   // addi t1, t0, -'0'
+93032000 ,   // li   t2, 2
+63687302 ,   // bltu t1, t2, binary_digit
+9303A000 ,   // li   t2, 10
+63667304 ,   // bltu t1, t2, binary_bad     ( 2 to 9 )
+638C0F02 ,   // beqz t6, binary_none
+1303F005 ,   // li   t1, '_'
+E39A62F2 ,   // bne  t0, t1, suffix
+138E1600 ,   // addi t3, a3, 1              ( a _: is a binary digit after it? )
+E376EEF2 ,   // bgeu t3, a4, suffix
+034E0E00 ,   // lbu  t3, 0(t3)
+130E0EFD ,   // addi t3, t3, -'0'
+93032000 ,   // li   t2, 2
+E37E7EF0 ,   // bgeu t3, t2, suffix
+// binary_digit:
+930F1000 ,   // li   t6, 1
+93861600 ,   // addi a3, a3, 1
+63F0E61A ,   // bgeu a3, a4, emit
+83C20600 ,   // lbu  t0, 0(a3)
+6FF09FFB ,   // j    binary_next
+// binary_none:
+93030600 ,   // ERROR m_binary, a2
+97020000 ,   //   +
+9382E263 ,   //   +
+6F00002E ,   //   +
+// binary_bad:
+13830200 ,   // mv   t1, t0
+93830600 ,   // ERROR m_binary_digit, a3
+97020000 ,   //   +
+9382C264 ,   //   +
+6F00C02C ,   //   +
+
+// A string: to the next ", on the same line.
+// string:
+93861600 ,   // addi a3, a3, 1
+63FCE602 ,   // bgeu a3, a4, string_unclosed
+83C20600 ,   // lbu  t0, 0(a3)
+1303A000 ,   // li   t1, '\n'
+63866202 ,   // beq  t0, t1, string_unclosed
+13032002 ,   // li   t1, '"'
+638A6200 ,   // beq  t0, t1, string_end
+1303C005 ,   // li   t1, '\\'
+E39062FE ,   // bne  t0, t1, string
+930F0000 ,   // li   t6, 0                  ( an escape: come back to string )
+6F00C009 ,   // j    escape
+// string_end:
+93861600 ,   // addi a3, a3, 1
+17050000 ,   // LA   a0, k_string
+1305D54F ,   //   +
+6F008013 ,   // j    emit
+// string_unclosed:
+93030600 ,   // ERROR m_string, a2
+97020000 ,   //   +
+93828252 ,   //   +
+6F000028 ,   //   +
+
+// A character: one byte, or one escape, between two '.
+// char:
+93861600 ,   // addi a3, a3, 1
+63FAE604 ,   // bgeu a3, a4, char_unclosed
+83C20600 ,   // lbu  t0, 0(a3)
+1303A000 ,   // li   t1, '\n'
+63846204 ,   // beq  t0, t1, char_unclosed
+13037002 ,   // li   t1, '\''
+63886204 ,   // beq  t0, t1, char_size      ( '' has no byte )
+1303C005 ,   // li   t1, '\\'
+63966200 ,   // bne  t0, t1, char_close
+930F1000 ,   // li   t6, 1                  ( an escape: come back to char_close )
+6F000005 ,   // j    escape
+// char_close:
+93861600 ,   // addi a3, a3, 1
+63F4E602 ,   // bgeu a3, a4, char_unclosed
+83C20600 ,   // lbu  t0, 0(a3)
+1303A000 ,   // li   t1, '\n'
+638E6200 ,   // beq  t0, t1, char_unclosed
+13037002 ,   // li   t1, '\''
+63926202 ,   // bne  t0, t1, char_size      ( more than one byte )
+93861600 ,   // addi a3, a3, 1
+17050000 ,   // LA   a0, k_char
+1305C549 ,   //   +
+6F00000D ,   // j    emit
+// char_unclosed:
+93030600 ,   // ERROR m_char, a2
+97020000 ,   //   +
+9382424D ,   //   +
+6F008021 ,   //   +
+// char_size:
+93030600 ,   // ERROR m_char_size, a2
+97020000 ,   //   +
+93827252 ,   //   +
+6F008020 ,   //   +
+
+// escape: a3 is at a \.  Check what is after it, and leave a3 at the
+// escape's last byte; then on to string (t6 = 0) or char_close (t6 = 1).
+// escape:
+138E1600 ,   // addi t3, a3, 1
+6370EE0A ,   // bgeu t3, a4, escape_unclosed
+83420E00 ,   // lbu  t0, 0(t3)
+1303A000 ,   // li   t1, '\n'
+638A6208 ,   // beq  t0, t1, escape_unclosed
+970E0000 ,   // LA   t4, escapes
+938E0E44 ,   //   +
+// escape_try:
+03C30E00 ,   // lbu  t1, 0(t4)
+630A0300 ,   // beqz t1, escape_x
+938E1E00 ,   // addi t4, t4, 1
+E39A62FE ,   // bne  t0, t1, escape_try
+93060E00 ,   // mv   a3, t3
+6F008004 ,   // j    escape_end
+// escape_x:
+13038007 ,   // li   t1, 'x'
+63946204 ,   // bne  t0, t1, escape_bad
+938E3600 ,   // addi t4, a3, 3              ( \xNN: two hex digits )
+63FAEE04 ,   // bgeu t4, a4, escape_x_bad
+03CF2600 ,   // lbu  t5, 2(a3)
+930E2000 ,   // li   t4, 2
+// escape_hex:
+13030FFD ,   // addi t1, t5, -'0'
+9303A000 ,   // li   t2, 10
+636A7300 ,   // bltu t1, t2, escape_hex_ok
+13630F02 ,   // ori  t1, t5, 0x20
+1303F3F9 ,   // addi t1, t1, -'a'
+93036000 ,   // li   t2, 6
+63787302 ,   // bgeu t1, t2, escape_x_bad
+// escape_hex_ok:
+03CF3600 ,   // lbu  t5, 3(a3)
+938EFEFF ,   // addi t4, t4, -1
+E39E0EFC ,   // bnez t4, escape_hex
+93863600 ,   // addi a3, a3, 3
+// escape_end:
+E3820FEC ,   // beqz t6, string
+6FF09FF3 ,   // j    char_close
+// escape_bad:
+13830200 ,   // mv   t1, t0
+93830600 ,   // ERROR m_escape, a3
+97020000 ,   //   +
+9382C245 ,   //   +
+6F004017 ,   //   +
+// escape_x_bad:
+93830600 ,   // ERROR m_escape_hex, a3
+97020000 ,   //   +
+93820246 ,   //   +
+6F004016 ,   //   +
+// escape_unclosed:
+E39E0FF2 ,   // bnez t6, char_unclosed
+6FF01FED ,   // j    string_unclosed
+
+// emit: a token: [a2, a3), of the kind whose name a0 points to.  Write
+// "LINE:COLUMN KIND TEXT".
+// emit:
+93030600 ,   // mv   t2, a2
+930F0000 ,   // li   t6, 0
+6F00C009 ,   // j    print_pos
+// emit_kind:
+93020002 ,   // li   t0, ' '
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F0500 ,   // mv   t5, a0
+83420F00 ,   // PUTS
+638E0200 ,   //   +
+83C55800 ,   //   +
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F1F00 ,   //   +
+6FF05FFE ,   //   +
+93020002 ,   // li   t0, ' '
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F0600 ,   // mv   t5, a2
+// emit_text:
+83420F00 ,   // lbu  t0, 0(t5)
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F1F00 ,   // addi t5, t5, 1
+E314DFFE ,   // bne  t5, a3, emit_text
+9302A000 ,   // li   t0, '\n'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+6FF01FA9 ,   // j    next
+
+// finish: the file's end.  The tokens are all there is to do: exit with 0.
+// finish:
+B7021000 ,   // li   t0, 0x100000           ( SiFive finisher )
+37530000 ,   // li   t1, 0x5555             ( PASS -> exit 0 )
+13035355 ,   //   +
+23A06200 ,   // sw   t1, 0(t0)
+// finish_spin:
+6F000000 ,   // j    finish_spin
+
+// print_pos: write "LINE:COLUMN" for the byte t2 points to, counting the
+// file's lines up to it; then on to emit_kind (t6 = 0) or error_text
+// (t6 = 1).  Clobbers t0-t5 and a1; not a0 or a2.
+// print_pos:
+130E1000 ,   // li   t3, 1                  ( t3 = the line )
+938E0700 ,   // mv   t4, a5                 ( t4 = where it starts )
+138F0700 ,   // mv   t5, a5
+// pos_scan:
+63707F02 ,   // bgeu t5, t2, pos_found
+03430F00 ,   // lbu  t1, 0(t5)
+130F1F00 ,   // addi t5, t5, 1
+9302A000 ,   // li   t0, '\n'
+E31853FE ,   // bne  t1, t0, pos_scan
+130E1E00 ,   // addi t3, t3, 1
+930E0F00 ,   // mv   t4, t5
+6FF05FFE ,   // j    pos_scan
+// pos_found:
+B38ED341 ,   // sub  t4, t2, t4
+938E1E00 ,   // addi t4, t4, 1              ( t4 = the column )
+// Write t3 in decimal: for each power of ten, largest first, how many times
+// it can be taken away is a digit.  Then the same for t4, if it is not 0.
+// pos_number:
+170F0000 ,   // LA   t5, powers
+130F4F1F ,   //   +
+93020000 ,   // li   t0, 0                  ( t0 = 0 until a digit is written )
+// pos_power:
+03230F00 ,   // lw   t1, 0(t5)
+93030000 ,   // li   t2, 0                  ( t2 = the digit )
+// pos_take:
+63686E00 ,   // bltu t3, t1, pos_digit
+330E6E40 ,   // sub  t3, t3, t1
+93831300 ,   // addi t2, t2, 1
+6FF05FFF ,   // j    pos_take
+// pos_digit:
+B3E27200 ,   // or   t0, t0, t2             ( no zeros before the first digit, )
+93352300 ,   // sltiu a1, t1, 2
+B3E2B200 ,   // or   t0, t0, a1             ( but the last digit always )
+638C0200 ,   // beqz t0, pos_no_digit
+93830303 ,   // addi t2, t2, '0'
+83C55800 ,   // PUTC t2
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23807800 ,   //   +
+// pos_no_digit:
+130F4F00 ,   // addi t5, t5, 4
+93051000 ,   // li   a1, 1
+E31EB3FA ,   // bne  t1, a1, pos_power
+63820E02 ,   // beqz t4, pos_end            ( that was the column )
+9302A003 ,   // li   t0, ':'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+138E0E00 ,   // mv   t3, t4
+930E0000 ,   // li   t4, 0
+6FF0DFF8 ,   // j    pos_number
+// pos_end:
+E38E0FEA ,   // beqz t6, emit_kind
+6F000005 ,   // j    error_text
+
+// error: t0 = the message, t2 = the byte it is about, t1 = a byte to put in
+// the message where it has a byte of value 1.  Write
+// "NAME:LINE:COLUMN: error: MESSAGE", and exit with 1.
+// error:
+13850200 ,   // mv   a0, t0
+13060300 ,   // mv   a2, t1
+130F0800 ,   // mv   t5, a6                 ( the file's name, up to its LF )
+// error_name:
+83420F00 ,   // lbu  t0, 0(t5)
+1303A000 ,   // li   t1, '\n'
+638E6200 ,   // beq  t0, t1, error_pos
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F1F00 ,   // addi t5, t5, 1
+6FF01FFE ,   // j    error_name
+// error_pos:
+9302A003 ,   // li   t0, ':'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+930F1000 ,   // li   t6, 1
+6FF05FF0 ,   // j    print_pos
+// error_text:
+170F0000 ,   // LA   t5, m_error
+130F1F23 ,   //   +
+83420F00 ,   // PUTS
+638E0200 ,   //   +
+83C55800 ,   //   +
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F1F00 ,   //   +
+6FF05FFE ,   //   +
+130F0500 ,   // mv   t5, a0
+// error_byte:
+83420F00 ,   // lbu  t0, 0(t5)
+130F1F00 ,   // addi t5, t5, 1
+6386020C ,   // beqz t0, fail
+13031000 ,   // li   t1, 1
+638C6200 ,   // beq  t0, t1, error_insert
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+6FF0DFFD ,   // j    error_byte
+// The byte for the message, in a2: as it is if it can be seen, and
+// otherwise as \xNN.
+// error_insert:
+130306FE ,   // addi t1, a2, -0x20
+9303F005 ,   // li   t2, 0x5F
+637C7300 ,   // bgeu t1, t2, error_hex      ( not 0x20 to 0x7E )
+83C55800 ,   // PUTC a2
+93F50502 ,   //   +
+E38C05FE ,   //   +
+2380C800 ,   //   +
+6FF0DFFB ,   // j    error_byte
+// error_hex:
+9302C005 ,   // li   t0, '\\'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+93028007 ,   // li   t0, 'x'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+93524600 ,   // srli t0, a2, 4
+130E2000 ,   // li   t3, 2                  ( two digits, the high one first )
+// error_hex_digit:
+93F2F200 ,   // andi t0, t0, 15
+1303A000 ,   // li   t1, 10
+63E46200 ,   // bltu t0, t1, error_hex_09
+93827200 ,   // addi t0, t0, 'A' - '0' - 10
+// error_hex_09:
+93820203 ,   // addi t0, t0, '0'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+93020600 ,   // mv   t0, a2
+130EFEFF ,   // addi t3, t3, -1
+E31A0EFC ,   // bnez t3, error_hex_digit
+6FF09FF5 ,   // j    error_byte
+
+// bad_marker: the line famc should have written is not as it should be.
+// bad_marker:
+170F0000 ,   // LA   t5, m_marker
+130F3F29 ,   //   +
+83420F00 ,   // PUTS
+638E0200 ,   //   +
+83C55800 ,   //   +
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+130F1F00 ,   //   +
+6FF05FFE ,   //   +
+// fail: end the line, and exit with 1.
+// fail:
+9302A000 ,   // li   t0, '\n'
+83C55800 ,   // PUTC t0
+93F50502 ,   //   +
+E38C05FE ,   //   +
+23805800 ,   //   +
+B7021000 ,   // li   t0, 0x100000           ( SiFive finisher )
+37330100 ,   // li   t1, 0x13333            ( FAIL -> exit 1 )
+13033333 ,   //   +
+23A06200 ,   // sw   t1, 0(t0)
+// fail_spin:
+6F000000 ,   // j    fail_spin
+
+// The powers of ten, for print_pos.
+// powers:
+00CA9A3B ,   // .word 1000000000, 100000000, 10000000, 1000000, 100000
+00E1F505 ,   //   +
+80969800 ,   //   +
+40420F00 ,   //   +
+A0860100 ,   //   +
+10270000 ,   // .word 10000, 1000, 100, 10, 1
+E8030000 ,   //   +
+64000000 ,   //   +
+0A000000 ,   //   +
+01000000 ,   //   +
+
+// The punctuators, the longest first: the length of each, and its bytes.
+// The table ends with a length of 0.  (To add one, add it here, before any
+// that is the start of it.)
+// puncts:
+033C3C3D ,   // .byte 3, '<', '<', '='
+033E3E3D ,   // .byte 3, '>', '>', '='
+032E2E2E ,   // .byte 3, '.', '.', '.'
+023A3A00 ,   // .byte 2, ':', ':', 0
+022D3E00 ,   // .byte 2, '-', '>', 0
+023C3C00 ,   // .byte 2, '<', '<', 0
+023E3E00 ,   // .byte 2, '>', '>', 0
+02262600 ,   // .byte 2, '&', '&', 0
+027C7C00 ,   // .byte 2, '|', '|', 0
+023D3D00 ,   // .byte 2, '=', '=', 0
+02213D00 ,   // .byte 2, '!', '=', 0
+023C3D00 ,   // .byte 2, '<', '=', 0
+023E3D00 ,   // .byte 2, '>', '=', 0
+022B3D00 ,   // .byte 2, '+', '=', 0
+022D3D00 ,   // .byte 2, '-', '=', 0
+022A3D00 ,   // .byte 2, '*', '=', 0
+022F3D00 ,   // .byte 2, '/', '=', 0
+02253D00 ,   // .byte 2, '%', '=', 0
+02263D00 ,   // .byte 2, '&', '=', 0
+027C3D00 ,   // .byte 2, '|', '=', 0
+025E3D00 ,   // .byte 2, '^', '=', 0
+01280000 ,   // .byte 1, '(', 0, 0
+01290000 ,   // .byte 1, ')', 0, 0
+017B0000 ,   // .byte 1, '{', 0, 0
+017D0000 ,   // .byte 1, '}', 0, 0
+015B0000 ,   // .byte 1, '[', 0, 0
+015D0000 ,   // .byte 1, ']', 0, 0
+012C0000 ,   // .byte 1, ',', 0, 0
+013B0000 ,   // .byte 1, ';', 0, 0
+012E0000 ,   // .byte 1, '.', 0, 0
+013A0000 ,   // .byte 1, ':', 0, 0
+012B0000 ,   // .byte 1, '+', 0, 0
+012D0000 ,   // .byte 1, '-', 0, 0
+012A0000 ,   // .byte 1, '*', 0, 0
+012F0000 ,   // .byte 1, '/', 0, 0
+01250000 ,   // .byte 1, '%', 0, 0
+01260000 ,   // .byte 1, '&', 0, 0
+017C0000 ,   // .byte 1, '|', 0, 0
+015E0000 ,   // .byte 1, '^', 0, 0
+017E0000 ,   // .byte 1, '~', 0, 0
+01210000 ,   // .byte 1, '!', 0, 0
+013C0000 ,   // .byte 1, '<', 0, 0
+013E0000 ,   // .byte 1, '>', 0, 0
+013D0000 ,   // .byte 1, '=', 0, 0
+00000000 ,   // .byte 0, 0, 0, 0
+
+// What may come after a \ (besides x and two hex digits).
+// escapes:
+6E747230 ,   // .asciz "ntr0\\\"'"
+5C222700 ,   //   +
+
+// The kinds of token, as --tokens names them.
+// k_ident:
+6964656E ,   // .asciz "ident"
+// k_number:
+// .asciz "number"
+74006E75 ,   //   +
+6D626572 ,   //   +
+// k_string:
+// .asciz "string"
+00737472 ,   //   +
+696E6700 ,   //   +
+// k_char:
+63686172 ,   // .asciz "char"
+// k_punct:
+// .asciz "punct"
+0070756E ,   //   +
+// k_param:
+// .asciz "param"
+63740070 ,   //   +
+6172616D ,   //   +
+
+// The messages.  \1 is where a byte goes.
+// m_error:
+// .asciz ": error: "
+003A2065 ,   //   +
+72726F72 ,   //   +
+// m_character:
+// .asciz "unexpected character '\1'"
+3A200075 ,   //   +
+6E657870 ,   //   +
+65637465 ,   //   +
+64206368 ,   //   +
+61726163 ,   //   +
+74657220 ,   //   +
+27012700 ,   //   +
+// m_string:
+756E7465 ,   // .asciz "unterminated string"
+726D696E ,   //   +
+61746564 ,   //   +
+20737472 ,   //   +
+696E6700 ,   //   +
+// m_char:
+756E7465 ,   // .asciz "unterminated character"
+726D696E ,   //   +
+61746564 ,   //   +
+20636861 ,   //   +
+72616374 ,   //   +
+// m_comment:
+// .asciz "unterminated comment"
+65720075 ,   //   +
+6E746572 ,   //   +
+6D696E61 ,   //   +
+74656420 ,   //   +
+636F6D6D ,   //   +
+656E7400 ,   //   +
+// m_escape:
+756E6B6E ,   // .asciz "unknown escape '\\\1'"
+6F776E20 ,   //   +
+65736361 ,   //   +
+70652027 ,   //   +
+5C012700 ,   //   +
+// m_escape_hex:
+65787065 ,   // .asciz "expected two hex digits after '\\x'"
+63746564 ,   //   +
+2074776F ,   //   +
+20686578 ,   //   +
+20646967 ,   //   +
+69747320 ,   //   +
+61667465 ,   //   +
+7220275C ,   //   +
+// m_char_size:
+// .asciz "a character literal is one byte"
+78270061 ,   //   +
+20636861 ,   //   +
+72616374 ,   //   +
+6572206C ,   //   +
+69746572 ,   //   +
+616C2069 ,   //   +
+73206F6E ,   //   +
+65206279 ,   //   +
+// m_hex:
+// .asciz "expected hex digits after '0x'"
+74650065 ,   //   +
+78706563 ,   //   +
+74656420 ,   //   +
+68657820 ,   //   +
+64696769 ,   //   +
+74732061 ,   //   +
+66746572 ,   //   +
+20273078 ,   //   +
+// m_binary:
+// .asciz "expected binary digits after '0b'"
+27006578 ,   //   +
+70656374 ,   //   +
+65642062 ,   //   +
+696E6172 ,   //   +
+79206469 ,   //   +
+67697473 ,   //   +
+20616674 ,   //   +
+65722027 ,   //   +
+30622700 ,   //   +
+// m_binary_digit:
+696E7661 ,   // .asciz "invalid digit '\1' in a binary number"
+6C696420 ,   //   +
+64696769 ,   //   +
+74202701 ,   //   +
+2720696E ,   //   +
+20612062 ,   //   +
+696E6172 ,   //   +
+79206E75 ,   //   +
+6D626572 ,   //   +
+// m_dollar:
+// .asciz "expected a name after '$'"
+00657870 ,   //   +
+65637465 ,   //   +
+64206120 ,   //   +
+6E616D65 ,   //   +
+20616674 ,   //   +
+65722027 ,   //   +
+// m_marker:
+// .asciz "famfile: the line before the file is not as tools/famc writes it"
+24270066 ,   //   +
+616D6669 ,   //   +
+6C653A20 ,   //   +
+74686520 ,   //   +
+6C696E65 ,   //   +
+20626566 ,   //   +
+6F726520 ,   //   +
+74686520 ,   //   +
+66696C65 ,   //   +
+20697320 ,   //   +
+6E6F7420 ,   //   +
+61732074 ,   //   +
+6F6F6C73 ,   //   +
+2F66616D ,   //   +
+63207772 ,   //   +
+69746573 ,   //   +
+20697400 ,   //   +
+// .balign 4, 0
+;
+
+use base::*;

@@ -1,0 +1,2 @@
+test/tokens/err_binary.fam:1:1: error: expected binary digits after '0b'
+exit 1

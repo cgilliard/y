@@ -1,0 +1,4 @@
+1:1 ident x
+1:3 punct =
+test/tokens/err_escape.fam:1:7: error: unknown escape '\q'
+exit 1

@@ -1,0 +1,4 @@
+1:1 ident c
+1:3 punct =
+test/tokens/err_char_none.fam:1:5: error: a character literal is one byte
+exit 1

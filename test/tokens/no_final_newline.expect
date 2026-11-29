@@ -1,0 +1,7 @@
+1:1 ident a
+1:2 punct /
+1:3 ident b
+2:1 ident d
+2:7 ident f
+2:8 punct /
+exit 0

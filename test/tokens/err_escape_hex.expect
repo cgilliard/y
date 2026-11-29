@@ -1,0 +1,2 @@
+test/tokens/err_escape_hex.fam:1:3: error: expected two hex digits after '\x'
+exit 1

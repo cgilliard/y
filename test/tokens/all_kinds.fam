@@ -1,0 +1,7 @@
+// a line comment
+macro add(a, b) { $a $b plus }   /* a block /* nested */ comment */
+let x1 = 0x2A_ffu8 + 1_000 - 0b1010 * 7i8;
+s = "hi \"there\"\n\x41"; c = 'a'; d = '\n'; e = '\'';
+a<<=b>>=c...d::e->f<<g>>h&&i||j==k!=l<=m>=n+=o-=p*=q/=r%=s&=t|=u^=v
+()[]{},;.:+-*/%&|^~!<>=
+_under score9 $rest... 12abc 0x1G 1_ 1__2

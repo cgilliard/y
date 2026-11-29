@@ -1,0 +1,4 @@
+1:1 ident x
+2:3 ident y
+test/tokens/err_hash.fam:2:5: error: unexpected character '#'
+exit 1

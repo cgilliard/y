@@ -10,6 +10,11 @@ library that will be written with this, and notes on them are parked in
 Where there is a real choice still to try out, it is marked **Option** and
 listed again at the end.
 
+**What is built so far:** section 1, the tokens, with their errors, in
+`lib/macro.S`. `tools/famc --tokens FILE.fam` writes a file's tokens, and
+`scripts/test.sh` checks them against `test/tokens/`. Sections 0 and 2 are
+still only this document.
+
 ## 0. Files
 
 There are two kinds of source file, told apart by extension:
@@ -64,13 +69,19 @@ A number may be followed directly by a **suffix**, which is an identifier:
 `1234u64`, `7i8`, `0xFFu8`. The macro core does not know what any suffix
 means. It keeps the suffix as part of the token and passes it along.
 
+A `_` belongs to the digits only when a digit follows it; otherwise it
+begins the suffix. `0x` and `0b` are lower case, and must have a digit
+after them. A digit from 2 to 9 straight after binary digits is an error
+rather than a new token.
+
 Escapes in characters and strings: `\n` `\t` `\r` `\0` `\\` `\"` `\'` `\xNN`.
 
 ### Punctuators
 
-Six have meaning to the macro core, as brackets and separators:
+Seven have meaning to the macro core: the brackets and separators, and
+the `...` of a parameter that takes the arguments that are left.
 
-    (  )  {  }  ,  ;
+    (  )  {  }  ,  ;  ...
 
 The rest are recognised as tokens and passed through untouched. The core
 gives them no meaning; they are there so the library can.
@@ -80,7 +91,8 @@ gives them no meaning; they are there so the library can.
     <<  >>  &&  ||  ==  !=  <=  >=
     +=  -=  *=  /=  %=  &=  |=  ^=  <<=  >>=
 
-The longest match wins: `<<=` is one token, not `<<` then `=`.
+The longest match wins: `<<=` is one token, not `<<` then `=`; and `<>=`
+is `<` then `>=`.
 
 This list is a table in the reader, and adding to it later is a small
 change: `++` would be one more entry. The one thing to watch is that a new
@@ -221,6 +233,10 @@ The messages. `X` stands for the token or name concerned:
 | a string or character with no closing quote on its line | `unterminated string`, `unterminated character` |
 | a `/*` with no matching `*/` | `unterminated comment` |
 | an escape that is not one of those listed | `unknown escape '\X'` |
+| `\x` without two hex digits after it | `expected two hex digits after '\x'` |
+| `0x` or `0b` with no digit after it | `expected hex digits after '0x'`, `expected binary digits after '0b'` |
+| a digit from 2 to 9 in a binary number | `invalid digit 'X' in a binary number` |
+| a `$` with no name after it | `expected a name after '$'` |
 | a character literal that is not one byte | `a character literal is one byte` |
 | a closing bracket with no opening one, or the wrong one | `unmatched 'X'` |
 | the input ends, or a bracket of another kind closes, before a bracket is closed | `expected 'X' to close the 'X' at LINE:COLUMN` |

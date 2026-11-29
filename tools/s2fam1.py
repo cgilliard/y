@@ -20,8 +20,14 @@
 #                                      `;`), a `use` statement, ...
 #     (blank)         (blank)
 # An instruction's own `# comment` goes in ( ) after it.  A line that is
-# several instructions (a `li` of a large number) is several lines, the
-# later ones marked `+` with what the disassembler calls them.
+# several words (a `li` of a large number, a string) is several lines, the
+# later ones marked `+`.
+#
+# Data is converted as instructions are: `.ascii`, `.asciz`, `.byte`,
+# `.word` become the hex words of their bytes.  Words are 4 bytes, so data
+# must be made up to a multiple of 4 before the next instruction or the
+# end of a definition: `.balign 4, 0` (with the `, 0`: without it the
+# assembler pads code only with whole instructions).
 #
 # So a .S is the bodies of its definitions, and `#fam` lines around them:
 #     #fam :I name
@@ -29,7 +35,9 @@
 #         ...instructions...
 #     #fam ;
 # Every branch and jump must be to a label in the file, and the code must
-# not care where it is: the core puts it where it likes.  The comments are
+# not care where it is: the core puts it where it likes.  So the address of
+# a label is to be had only relative to the pc: `auipc` and `addi` with the
+# %hi and %lo of a difference of two labels, not `la`.  The comments are
 # `//`, the word of lib/base.fam1: that must be compiled before the .fam1 is.
 # In a `:M` definition no comment may have a `;` standing alone, for there
 # the first one ends the body; that is refused here.
@@ -41,14 +49,15 @@
 #   s2fam1.py --check                            convert every lib/*.S and say
 #                                               whether each committed .fam1
 #                                               is identical (exit 1 if not)
-# It needs python3 and the GNU assembler, objdump and nm for RISC-V
-# (riscv64-unknown-elf-as, -objdump, -nm).
+# It needs python3 and the GNU assembler, objdump, objcopy and nm for
+# RISC-V (riscv64-unknown-elf-as, -objdump, -objcopy, -nm).
 
 import os, re, subprocess, sys
 
 AS    = "riscv64-unknown-elf-as"
 ODUMP = "riscv64-unknown-elf-objdump"
 NM    = "riscv64-unknown-elf-nm"
+OCOPY = "riscv64-unknown-elf-objcopy"
 
 USAGE = "usage: s2fam1.py INPUT.S [-o OUTPUT.fam1] | --all | --check"
 
@@ -87,47 +96,74 @@ def main():
     else: sys.stdout.write(text)
     return 0
 
+def split_comment(line):
+    """(code, comment) of a source line: at the first # that is not in a string."""
+    quote = None
+    k = 0
+    while k < len(line):
+        c = line[k]
+        if quote:
+            if c == "\\": k += 1
+            elif c == quote: quote = None
+        elif c in "\"'": quote = c
+        elif c == "#": return line[:k], line[k+1:]
+        k += 1
+    return line, ""
+
 def convert(inp):
-    """The fam text for the assembly file inp."""
-    obj = inp + ".s2fam1.o"
+    """The fam1 text for the assembly file inp."""
+    obj, lst, raw = inp + ".s2fam1.o", inp + ".s2fam1.lst", inp + ".s2fam1.bin"
     try:
-        subprocess.run([AS, "-g", "-march=rv32i_zicsr", "-mabi=ilp32", "-o", obj, inp], check=True)
-        dis = subprocess.run([ODUMP, "-dlz", obj], check=True, capture_output=True, text=True).stdout
+        subprocess.run([AS, "-march=rv32i_zicsr", "-mabi=ilp32", f"-aln={lst}",
+                        "--listing-cont-lines=1000000", "-o", obj, inp], check=True)
+        listing = open(lst).read()
+        relocs = subprocess.run([ODUMP, "-r", obj], check=True, capture_output=True, text=True).stdout
         undefined = subprocess.run([NM, "-u", obj], check=True, capture_output=True, text=True).stdout.split()
+        subprocess.run([OCOPY, "-O", "binary", "-j", ".text", obj, raw], check=True)
+        binary = open(raw, "rb").read()
     finally:
-        if os.path.exists(obj): os.remove(obj)
+        for f in (obj, lst, raw):
+            if os.path.exists(f): os.remove(f)
     undefined = [u for u in undefined if u != "U"]
     if undefined:
         sys.exit(f"s2fam1: {inp}: not defined in the file: {' '.join(undefined)}")
+    # Branches and jumps to labels in the file are complete in the object.
+    # Anything else that is left for a linker (`la`, `call`, ...) is not.
+    for m in re.finditer(r"^[0-9a-f]+\s+(R_RISCV_\w+)\s+(\S+)", relocs, re.M):
+        if m.group(1) not in ("R_RISCV_BRANCH", "R_RISCV_JAL"):
+            sys.exit(f"s2fam1: {inp}: {m.group(1)} for {m.group(2)}: "
+                     "an address the assembler leaves to a linker (use auipc with %hi/%lo of a difference)")
 
-    # objdump -dl: instructions in address order, each after the `file:NNN`
-    # line that says which source line it is from.  An instruction is
-    #     "  9c:\t00050493          \tmv\ts1,a0"
-    line_re = re.compile(r"^\S*:(\d+)$")
-    insn_re = re.compile(r"^\s*[0-9a-f]+:\t([0-9a-f]{8})\s+(.*)$")
-    short_re = re.compile(r"^\s*[0-9a-f]+:\t[0-9a-f]{4}\s")
-    by_line = {}                            # source line -> [(word, disassembly)]
-    cur = 0
-    for ln in dis.splitlines():
-        m = line_re.match(ln)
-        if m: cur = int(m.group(1)); continue
-        if short_re.match(ln):
-            sys.exit(f"s2fam1: {inp}:{cur}: not a 4-byte instruction (data is not converted)")
-        m = insn_re.match(ln)
+    # The listing: for each source line that makes bytes,
+    #     "   9 0000 B7523412 \t    li t0, 0x12345678"
+    # then, if there are more than fit, lines of "   9      93828267 ".
+    first_re = re.compile(r"^\s*(\d+) ([0-9a-f]{4,}) ([0-9A-F]+)\s*\t")
+    more_re  = re.compile(r"^\s*(\d+)\s+([0-9A-F]+)\s*$")
+    by_line, at = {}, {}                    # source line -> its bytes; -> its address
+    for ln in listing.splitlines():
+        m = first_re.match(ln)
         if m:
-            v = m.group(1)
-            word = (v[6:8] + v[4:6] + v[2:4] + v[0:2]).upper()
-            by_line.setdefault(cur, []).append((word, re.sub(r"\s+", " ", m.group(2)).strip()))
+            n = int(m.group(1)); at.setdefault(n, int(m.group(2), 16))
+            by_line[n] = by_line.get(n, b"") + bytes.fromhex(m.group(3)); continue
+        m = more_re.match(ln)
+        if m: by_line[int(m.group(1))] += bytes.fromhex(m.group(2))
+    if b"".join(by_line[n] for n in sorted(by_line)) != binary:
+        sys.exit(f"s2fam1: {inp}: the listing and the object do not agree")
 
     out = []
     in_macro = False                        # between `#fam :M ...` and its `#fam ;`
+    part = b""                              # bytes of a word not complete yet
     def comment(n, text):
         if in_macro and ";" in text.split():
             sys.exit(f"s2fam1: {inp}:{n}: a ';' alone in a comment would end the :M body")
         return ("// " + text).rstrip()
-    for n, raw in enumerate(open(inp).read().splitlines(), 1):
+    def whole(n):
+        if part: sys.exit(f"s2fam1: {inp}:{n}: what is before this does not end on a 4-byte boundary")
+    lines = open(inp).read().splitlines()
+    for n, raw in enumerate(lines, 1):
         s = raw.strip()
         if s.startswith("#fam ") or s == "#fam":
+            whole(n)
             fam = s[4:].strip()
             words = fam.split()
             if words[:1] == [":M"]: in_macro = True
@@ -138,15 +174,25 @@ def convert(inp):
         elif s.startswith("#"):
             out.append(comment(n, raw.strip()[1:].removeprefix(" ")))
         elif n in by_line:
-            code, _, note = s.partition("#")
+            code, note = split_comment(s)
             code = re.sub(r"^\w+:\s*", "", code.strip())        # a label on the line
             parts = code.split(None, 1)
-            code = f"{parts[0]:<5}{parts[1] if len(parts) > 1 else ''}".rstrip()
+            data = parts[0].startswith(".")
+            if not data and (at[n] % 4 or len(by_line[n]) % 4):
+                sys.exit(f"s2fam1: {inp}:{n}: an instruction that is not on a 4-byte boundary")
+            code = f"{parts[0]:<4} {parts[1] if len(parts) > 1 else ''}".rstrip()
             text = f"{code:<28}( {note.strip()} )" if note.strip() else code
-            for k, (word, asm) in enumerate(by_line[n]):
-                out.append(f"{word} ,   " + comment(n, text if k == 0 else "  + " + asm))
+            if part:                        # the line starts inside a word
+                out.append(comment(n, text)); text = None
+            part += by_line[n]
+            while len(part) >= 4:
+                out.append(f"{part[:4].hex().upper()} ,   " + comment(n, "  +" if text is None else text))
+                part, text = part[4:], None
+            if text is not None:            # not a whole word yet
+                out.append(comment(n, text))
         else:
             out.append(comment(n, s))       # a label, or a directive: nothing to emit
+    whole(len(lines))
     return "\n".join(out) + "\n"
 
 if __name__ == "__main__":

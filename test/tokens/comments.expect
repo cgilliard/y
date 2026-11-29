@@ -1,0 +1,4 @@
+1:1 ident a
+4:7 ident f
+4:14 ident g
+exit 0

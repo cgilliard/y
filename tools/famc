@@ -4,8 +4,14 @@
 #
 # There are two kinds of source file.  A .fam1 file is low-level fam: hex
 # words and the definitions `:` `:M` `:I`, which the core reads as it is.
-# A .fam file is the macro language (doc/macro-core.md); nothing compiles
-# those yet, and famc says so of one.  What follows is about .fam1 files.
+# A .fam file is the macro language (doc/macro-core.md), which lib/macro.fam1
+# reads.  It cannot compile one yet, and famc says so; what it can do is
+#
+#   famc --tokens FILE.fam  write the file's tokens, one a line, as
+#                           LINE:COLUMN KIND TEXT -- or the first thing
+#                           wrong in it, as FILE:LINE:COLUMN: error: ...
+#
+# What follows is about .fam1 files.
 #
 # A program says what it needs with statements like
 #     use abc::def::name;
@@ -60,7 +66,11 @@ zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
 zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 
 die() { printf 'famc: %s\n' "$*" >&2; exit 1; }
-usage() { echo "usage: famc [-o OUT] [-L DIR]... [--list] FILE.fam1" >&2; exit 2; }
+usage() {
+        echo "usage: famc [-o OUT] [-L DIR]... [--list] FILE.fam1" >&2
+        echo "       famc --tokens FILE.fam" >&2
+        exit 2
+}
 
 # the repository is where this script is, one up; named from here if it can be
 case $0 in */*) root=${0%/*}/.. ;; *) root=.. ;; esac
@@ -73,12 +83,13 @@ esac
 lib=${pre}lib
 core=${pre}bin/fam
 
-out= list= file= dirs=
+out= list= tokens= file= dirs=
 while [ $# -gt 0 ]; do
         case $1 in
         -o)     [ $# -ge 2 ] || usage; out=$2; shift ;;
         -L)     [ $# -ge 2 ] || usage; dirs=$dirs${2%/}$nl; shift ;;
         --list) list=1 ;;
+        --tokens) tokens=1 ;;
         -*)     usage ;;
         *)      [ -z "$file" ] || usage; file=$1 ;;
         esac
@@ -206,7 +217,14 @@ visit() {
 # lib/use.fam1 first, whatever is named -- after what it names itself
 [ -r "$lib/use.fam1" ] || die "cannot read $lib/use.fam1"
 visit "$lib/use.fam1"
-visit "$file"
+if [ -n "$tokens" ]; then
+        # the macro core, and then the file for it to read: see below
+        case $file in *.fam) ;; *) die "--tokens is for a .fam file, which $file is not" ;; esac
+        [ -r "$lib/macro.fam1" ] || die "cannot read $lib/macro.fam1"
+        visit "$lib/macro.fam1"
+else
+        visit "$file"
+fi
 
 if [ -n "$list" ]; then
         printf '%s' "$files"
@@ -225,6 +243,16 @@ for f in $files; do
         cat "$f" || exit 1
         echo
 done > "$tmp/in"
+# A .fam file is for the macro core, lib/macro.fam1, which is told of it by
+# a line before it: `famfile`, what to do (t: write its tokens), how many
+# bytes it has, and its name.
+if [ -n "$tokens" ]; then
+        {
+                printf 'famfile t %s %s\n' "$(($(wc -c < "$file")))" "$file"
+                cat "$file" || exit 1
+                echo
+        } >> "$tmp/in"
+fi
 printf '\004\004\004\004' >> "$tmp/in"
 
 # where -- if the core said `src XXXXXXXX`, say which file and line that is.
@@ -258,9 +286,18 @@ qemu-system-riscv32 \
         -device loader,file="$core",addr=0x80000000
 status=$?
 if [ $status -ne 0 ]; then
-        echo "famc: $file: error:" >&2
-        cat "$tmp/out" >&2
-        where
+        # The fam core says `? ...`, and where is worked out here.  The macro
+        # core says all there is to say itself.
+        case $(cat "$tmp/out") in
+        "?"*)   echo "famc: $file: error:" >&2
+                cat "$tmp/out" >&2
+                where ;;
+        *)      cat "$tmp/out" >&2 ;;
+        esac
         exit 1
+fi
+if [ -n "$tokens" ]; then
+        cat "$tmp/out"
+        exit 0
 fi
 cat "$tmp/out" > "$out" || die "cannot write $out"
