@@ -1,32 +1,47 @@
 #!/bin/sh
-# tools/famc [-o OUT] [-L DIR]... FILE.fam -- compile a fam program, with
+# tools/famc [-o OUT] [-L DIR]... FILE.fam1 -- compile a fam program, with
 # the files its `use` statements name.
 #
+# There are two kinds of source file.  A .fam1 file is low-level fam: hex
+# words and the definitions `:` `:M` `:I`, which the core reads as it is.
+# A .fam file is the macro language (doc/macro-core.md); nothing compiles
+# those yet, and famc says so of one.  What follows is about .fam1 files.
+#
 # A program says what it needs with statements like
-#     use abc::def;
-# and famc finds the files: abc::def is the file abc/def.fam of the library,
-# which is lib/ here (and before it any DIR given with -L).  Those files may
-# have `use` statements of their own.  What the core (bin/fam) is given to
+#     use abc::def::name;
+#     use abc::def::*;
+# The last name is a word (or macro, or immediate word) that the program
+# wants, or `*` for all there are, and what is before it is the file they
+# are in.  famc finds the files: abc::def is the file abc/def.fam1 (or
+# abc/def.fam, but not both) of the library, which is lib/ here (and before it any DIR given with -L).  Those
+# files may have `use` statements of their own.  What the core (bin/fam) is given to
 # compile is, in this order:
-#     lib/use.fam       always: it is what lets the core read a `use`.
+#     lib/use.fam1       always: it is what lets the core read a `use`.
 #                       Before it, as for any file, what it names itself:
-#                       lib/base.fam
+#                       lib/base.fam1
 #     the files named   each one after the files it names itself, and once
 #                       only, however many name it
-#     FILE.fam
-# What the core writes is OUT: bin/NAME for NAME.fam, if no -o says.
+#     FILE.fam1
+# What the core writes is OUT: bin/NAME for NAME.fam1, if no -o says.
 #
-# A `use` statement is all on one line: `use`, a path (names, with `::`
-# between them), and `;` with whitespace or the line's end after it.  One
+# famc puts whole files in the input.  That a name is defined, once its
+# file has been compiled, is checked by lib/use.fam1, as the core reads the
+# statement; nothing keeps a program from the other names of a file.
+#
+# A `use` statement is all on one line: `use`, a path (two names or more
+# with `::` between them, the last of which may be `*`), and `;` with
+# whitespace or the line's end after it.  One
 # after a `//` (the rest of a line is a comment after that) does not count;
 # nor does a `use` that is the name in a definition (`:I use`).
-# famc and lib/use.fam read them the same way; one that is not written so is
+# famc and lib/use.fam1 read them the same way; one that is not written so is
 # an error, here, with its file and line.
 #
 # When the core stops with `? src XXXXXXXX`, famc says which file and line
 # that is.  (For what is wrong inside a macro, it is where the macro is.)
+# `? use src XXXXXXXX` is lib/use.fam1 refusing a statement: most likely for
+# a name that is not defined, famc having read the statement itself.
 #
-#   famc --list FILE.fam    only say which files would be compiled, in order
+#   famc --list FILE.fam1    only say which files would be compiled, in order
 #
 # MEM and CPU set the machine, as for tools/q32.  It needs sh, cat, wc,
 # head, mktemp and qemu-system-riscv32; and bin/fam, which scripts/build.sh
@@ -45,7 +60,7 @@ zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
 zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 
 die() { printf 'famc: %s\n' "$*" >&2; exit 1; }
-usage() { echo "usage: famc [-o OUT] [-L DIR]... [--list] FILE.fam" >&2; exit 2; }
+usage() { echo "usage: famc [-o OUT] [-L DIR]... [--list] FILE.fam1" >&2; exit 2; }
 
 # the repository is where this script is, one up; named from here if it can be
 case $0 in */*) root=${0%/*}/.. ;; *) root=.. ;; esac
@@ -71,20 +86,27 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$file" ] || usage
 [ -r "$file" ] || die "cannot read $file"
+case $file in *.fam1|*.fam) ;; *) die "$file is neither a .fam1 nor a .fam file" ;; esac
 dirs=$dirs$lib
 if [ -z "$out" ]; then
-        out=${file##*/}; out=${pre}bin/${out%.fam}
+        out=${file##*/}; out=${out%.fam1}; out=${pre}bin/${out%.fam}
 fi
 
-# is_path P -- is P names with :: between them?
+# is_path P -- is P names with :: between them: two or more, of which the
+# last may be * instead?
 is_path() {
-        p_rest=$1
+        p_rest=$1 p_names=0
         while :; do
                 p_name=${p_rest%%::*}
                 case $p_name in
+                \*)     [ "$p_name" = "$p_rest" ] && [ $p_names -gt 0 ] || return 1 ;;
                 ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) return 1 ;;
                 esac
-                [ "$p_name" = "$p_rest" ] && return 0
+                p_names=$((p_names + 1))
+                if [ "$p_name" = "$p_rest" ]; then
+                        [ $p_names -ge 2 ]
+                        return
+                fi
                 p_rest=${p_rest#*::}
         done
 }
@@ -114,7 +136,8 @@ uses() {
                                 *)      u_path=$u_word; u_state=2 ;;
                                 esac
                                 is_path "$u_path" || die "$1:$u_n: bad use statement:" \
-                                        "'$u_path' is not a path (names, with :: between them)" ;;
+                                        "'$u_path' is not a file and what is wanted from it" \
+                                        "(abc::name or abc::*)" ;;
                         2)      [ "$u_word" = ";" ] || die "$1:$u_n: bad use statement:" \
                                         "';' must follow $u_path, not '$u_word'"
                                 u_state=0 ;;
@@ -127,20 +150,27 @@ uses() {
         done < "$1"
 }
 
-# module PATH -- which file is abc::def?  $found, if there is one; and
-# $f_rel, the file's name within a library, either way.
+# module PATH -- which file is the abc::def of abc::def::name?  $found, if
+# there is one; and $f_rel, the file's name within a library, less its
+# .fam1 or .fam, either way.  A library with both is an error.
 module() {
-        f_rest=$1 f_rel=
+        f_rest=${1%::*} f_rel=
         while :; do
                 case $f_rest in
                 *::*)   f_rel=$f_rel${f_rest%%::*}/; f_rest=${f_rest#*::} ;;
-                *)      f_rel=$f_rel$f_rest.fam; break ;;
+                *)      f_rel=$f_rel$f_rest; break ;;
                 esac
         done
         f_ifs=$IFS; IFS=$nl
         for f_dir in $dirs; do
                 IFS=$f_ifs
-                found=$f_dir/$f_rel
+                found=$f_dir/$f_rel.fam1
+                if [ -f "$found" ]; then
+                        [ ! -f "$f_dir/$f_rel.fam" ] ||
+                                die "there are both $found and $f_dir/$f_rel.fam"
+                        return 0
+                fi
+                found=$f_dir/$f_rel.fam
                 [ -f "$found" ] && return 0
         done
         IFS=$f_ifs
@@ -159,19 +189,23 @@ add() {
 seen=$nl
 visit() {
         case $seen in *"$nl$1$nl"*) return 0 ;; esac
+        case $1 in *.fam)
+                die "$1 is a .fam file, the macro language, which cannot be compiled yet" \
+                        "(low-level files are .fam1)" ;;
+        esac
         seen=$seen$1$nl
         v_uses=$(uses "$1") || exit 1
         for v_use in $v_uses; do
-                module "${v_use#*:}" || die "$1:${v_use%%:*}: use ${v_use#*:}:" \
-                        "there is no $f_rel in $(echo $dirs)"
+                module "${v_use#*:}" || die "$1:${v_use%%:*}: use ${v_use#*:};" \
+                        "there is no $f_rel.fam1 or $f_rel.fam in $(echo $dirs)"
                 visit "$found"
         done
         add "$1"
 }
 
-# lib/use.fam first, whatever is named -- after what it names itself
-[ -r "$lib/use.fam" ] || die "cannot read $lib/use.fam"
-visit "$lib/use.fam"
+# lib/use.fam1 first, whatever is named -- after what it names itself
+[ -r "$lib/use.fam1" ] || die "cannot read $lib/use.fam1"
+visit "$lib/use.fam1"
 visit "$file"
 
 if [ -n "$list" ]; then
@@ -197,6 +231,10 @@ printf '\004\004\004\004' >> "$tmp/in"
 where() {
         w_text=$(cat "$tmp/out")
         case $w_text in *"src "????????*) ;; *) return ;; esac
+        case $w_text in "? use src "*)
+                w_what=" (a use statement: is the name it wants defined by then?)" ;;
+        *)      w_what= ;;
+        esac
         w_hex=${w_text#*src }
         w_hex=${w_hex%"${w_hex#????????}"}
         case $w_hex in *[!0-9A-F]*) return ;; esac
@@ -204,7 +242,7 @@ where() {
         for w_file in $files; do
                 w_size=$(($(wc -c < "$w_file") + 1))
                 if [ "$w_at" -lt "$w_size" ]; then
-                        echo "famc: that is $w_file:$(($(head -c "$w_at" "$w_file" | wc -l) + 1))" >&2
+                        echo "famc: that is $w_file:$(($(head -c "$w_at" "$w_file" | wc -l) + 1))$w_what" >&2
                         return
                 fi
                 w_at=$((w_at - w_size))

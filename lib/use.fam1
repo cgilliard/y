@@ -1,0 +1,231 @@
+// use  ( C: -- )   COMPILE-TIME: read a `use` statement from the source
+//        and check it.  It emits nothing: the files a program's `use`
+//        statements name are put in the input, before the program, by
+//        tools/famc.  This word is what lets the core read past them --
+//        and refuses the ones that are not written properly.
+//
+//        A statement is one of
+//            use abc::def::name;
+//            use abc::def::*;
+//        that is: `use`; spaces or tabs; a path, which is names with `::`
+//        between them, a name being letters, digits and `_` and not
+//        starting with a digit; spaces or tabs, if any; `;`; and then
+//        whitespace or the end of the input.  It is all on one line.
+//
+//        The path's last name is a word, a macro or an immediate word that
+//        the file wants, and what is before it the file that defines it:
+//        tools/famc takes abc::def to be the file abc/def.fam1 of the
+//        library.  So a path has two names at least.  In place of the last
+//        name, `*` is everything in the file.
+//
+//        A name that is wanted must be defined by the time the statement
+//        is read -- famc has put the file that defines it earlier in the
+//        input.  That it is defined is all that is checked: not which file
+//        defined it, and every name of a file that is there can be used,
+//        named or not.
+//
+//        A statement not written so, or wanting a name that is not
+//        defined, stops the compiler with exit code 1 and
+//            ? use src XXXXXXXX
+//        where XXXXXXXX is how far into the input the wrong byte is (for a
+//        name not defined, where the name starts), in hex -- as the core's
+//        own `? src XXXXXXXX out XXXXXXXX` says.
+//
+//        An :I word.  It reads the source at s1, bounded by s2, and
+//        leaves s1 just past the `;`; clobbers t0-t6 and a0-a7.
+//
+//        This is written in lib/use.S; tools/s2fam1.py makes lib/use.fam1
+//        from it.
+
+:I use
+// use:
+13080000 ,   // addi a6, x0, 0              ( a6 = how many names the path has so far )
+93080000 ,   // addi a7, x0, 0              ( a7 = 1 once the path has ended with * )
+//        Spaces and tabs before the path
+// sp1:
+63F82417 ,   // bgeu s1, s2, bad            ( the input ends: no path )
+83C20400 ,   // lbu  t0, 0(s1)
+13030002 ,   // addi t1, x0, 0x20
+63866200 ,   // beq  t0, t1, sp1_skip       ( a space )
+13039000 ,   // addi t1, x0, 0x09
+63966200 ,   // bne  t0, t1, name           ( not a tab: a name starts here )
+// sp1_skip:
+93841400 ,   // addi s1, s1, 1
+6FF05FFE ,   // jal  x0, sp1
+//        T0 = the byte a name must start with: a letter or _ (or it is the
+//        * that ends a path).  The name is packed as the core packs the
+//        names in its table, to look the last one up there: t5 = its bytes
+//        0-3, t6 = its bytes 4-7, lowest first.
+// name:
+93870400 ,   // addi a5, s1, 0              ( a5 = where this name starts )
+130F0000 ,   // addi t5, x0, 0
+930F0000 ,   // addi t6, x0, 0
+930E0000 ,   // addi t4, x0, 0              ( t4 = its length )
+9303A001 ,   // addi t2, x0, 26
+1303A002 ,   // addi t1, x0, 0x2A
+638E6208 ,   // beq  t0, t1, star           ( * )
+13E30202 ,   // ori  t1, t0, 0x20           ( a letter, either case, is now a-z )
+1303F3F9 ,   // addi t1, t1, -0x61
+63667300 ,   // bltu t1, t2, name_add
+1303F005 ,   // addi t1, x0, 0x5F
+63926212 ,   // bne  t0, t1, bad            ( nor _: not a name )
+//        T0 is a byte of the name: pack it, if it is one of the first 8
+// name_add:
+13038000 ,   // addi t1, x0, 8
+63F26E02 ,   // bgeu t4, t1, name_next
+13F33E00 ,   // andi t1, t4, 3
+13133300 ,   // slli t1, t1, 3
+339E6200 ,   // sll  t3, t0, t1
+13034000 ,   // addi t1, x0, 4
+63E66E00 ,   // bltu t4, t1, name_lo
+B3EFCF01 ,   // or   t6, t6, t3
+6F008000 ,   // jal  x0, name_next
+// name_lo:
+336FCF01 ,   // or   t5, t5, t3
+//        The rest of the name: letters, digits and _
+// name_next:
+938E1E00 ,   // addi t4, t4, 1
+93841400 ,   // addi s1, s1, 1
+63F8240F ,   // bgeu s1, s2, bad            ( the input ends: no ';' )
+83C20400 ,   // lbu  t0, 0(s1)
+13E30202 ,   // ori  t1, t0, 0x20
+1303F3F9 ,   // addi t1, t1, -0x61
+E36073FC ,   // bltu t1, t2, name_add       ( a letter )
+1303F005 ,   // addi t1, x0, 0x5F
+E38C62FA ,   // beq  t0, t1, name_add       ( _ )
+138302FD ,   // addi t1, t0, -0x30
+130EA000 ,   // addi t3, x0, 10
+E366C3FB ,   // bltu t1, t3, name_add       ( a digit )
+//        After a name: '::' and another name (or *), or the end of the path
+13081800 ,   // addi a6, a6, 1
+1303A003 ,   // addi t1, x0, 0x3A
+639E6202 ,   // bne  t0, t1, sp2            ( not ':': the path has ended )
+138E1400 ,   // addi t3, s1, 1
+637C2E0B ,   // bgeu t3, s2, bad
+034E0E00 ,   // lbu  t3, 0(t3)
+63186E0A ,   // bne  t3, t1, bad            ( one ':' alone )
+93842400 ,   // addi s1, s1, 2
+63F4240B ,   // bgeu s1, s2, bad            ( the input ends after '::' )
+83C20400 ,   // lbu  t0, 0(s1)
+6FF01FF5 ,   // jal  x0, name
+//        A * where a name would start: everything in the file.  It ends the
+//        path, and cannot be all of it
+// star:
+630E0808 ,   // beq  a6, x0, bad            ( no file before it )
+13081800 ,   // addi a6, a6, 1
+93081000 ,   // addi a7, x0, 1
+93841400 ,   // addi s1, s1, 1
+63F62409 ,   // bgeu s1, s2, bad            ( the input ends: no ';' )
+83C20400 ,   // lbu  t0, 0(s1)
+//        Spaces and tabs after the path, t0 = the byte at s1
+// sp2:
+13030002 ,   // addi t1, x0, 0x20
+63866200 ,   // beq  t0, t1, sp2_skip
+13039000 ,   // addi t1, x0, 0x09
+639A6200 ,   // bne  t0, t1, semi
+// sp2_skip:
+93841400 ,   // addi s1, s1, 1
+63F82407 ,   // bgeu s1, s2, bad            ( the input ends: no ';' )
+83C20400 ,   // lbu  t0, 0(s1)
+6FF05FFE ,   // jal  x0, sp2
+//        The ';', and after it whitespace or the end of the input
+// semi:
+1303B003 ,   // addi t1, x0, 0x3B
+63906206 ,   // bne  t0, t1, bad            ( not ';' )
+93841400 ,   // addi s1, s1, 1
+63F02403 ,   // bgeu s1, s2, check          ( the input ends: good )
+83C20400 ,   // lbu  t0, 0(s1)
+13030002 ,   // addi t1, x0, 0x20
+638A6200 ,   // beq  t0, t1, check          ( a space )
+138372FF ,   // addi t1, t0, -0x09
+130E5000 ,   // addi t3, x0, 5
+6364C301 ,   // bltu t1, t3, check          ( tab, LF, VT, FF or CR )
+6F00C003 ,   // jal  x0, bad
+//        The statement is written properly.  Its path must be a file and
+//        something in it; and if that is a name, not *, the name must be
+//        defined: one of those in the core's name table, which is 20 bytes
+//        for each from s7 to s6, the packed name first
+// check:
+13032000 ,   // addi t1, x0, 2
+63686802 ,   // bltu a6, t1, bad_name       ( one name: a file, and nothing in it )
+6390080E ,   // bne  a7, x0, done           ( *: everything )
+13038000 ,   // addi t1, x0, 8
+6362D303 ,   // bltu t1, t4, bad_name       ( longer than any name defined )
+93820B00 ,   // addi t0, s7, 0
+// find:
+63FE6201 ,   // bgeu t0, s6, bad_name       ( not in the table )
+03A30200 ,   // lw   t1, 0(t0)
+6316E301 ,   // bne  t1, t5, find_next
+03A34200 ,   // lw   t1, 4(t0)
+6300F30D ,   // beq  t1, t6, done           ( there it is )
+// find_next:
+93824201 ,   // addi t0, t0, 20
+6FF09FFE ,   // jal  x0, find
+//        What is wrong is the path's last name
+// bad_name:
+93840700 ,   // addi s1, a5, 0
+//        S1 = the byte that is wrong.  Write "? use src XXXXXXXX", where
+//        XXXXXXXX is how far s1 is into the input (as the core's own "?
+//        src" is),
+//        And exit with 1.
+// bad:
+B7020010 ,   // lui  t0, 0x10000            ( UART base 0x10000000 )
+370E1000 ,   // lui  t3, 0x100
+338ECB01 ,   // add  t3, s7, t3             ( the core's call-site table, whose )
+032E8E01 ,   // lw   t3, 24(t3)             ( word 24 is where the input starts )
+B385C441 ,   // sub  a1, s1, t3             ( a1 = how far in s1 is )
+37267573 ,   // lui  a2, 0x73752
+1306F603 ,   // addi a2, a2, 0x03F          ( a2 = "? us" )
+B7267372 ,   // lui  a3, 0x72732
+93865606 ,   // addi a3, a3, 0x065          ( a3 = "e sr" )
+37270000 ,   // lui  a4, 0x2
+13073706 ,   // addi a4, a4, 0x063          ( a4 = "c " )
+//        Write the bytes of a2, lowest first, then those of a3 and a4
+// text:
+03C35200 ,   // lbu  t1, 5(t0)              ( LSR )
+13730302 ,   // andi t1, t1, 0x20           ( THR-empty bit )
+E30C03FE ,   // beq  t1, x0, text
+2380C200 ,   // sb   a2, 0(t0)
+13568600 ,   // srli a2, a2, 8
+E31606FE ,   // bne  a2, x0, text
+13860600 ,   // addi a2, a3, 0
+93060700 ,   // addi a3, a4, 0
+13070000 ,   // addi a4, x0, 0
+E31E06FC ,   // bne  a2, x0, text
+130F8000 ,   // addi t5, x0, 8              ( 8 hex digits )
+//        Write the top 4 bits of a1 as a hex digit
+// hex:
+13D5C501 ,   // srli a0, a1, 28
+93954500 ,   // slli a1, a1, 4
+9303A000 ,   // addi t2, x0, 10
+63647500 ,   // bltu a0, t2, hex_digit
+13057500 ,   // addi a0, a0, 7              ( A-F )
+// hex_digit:
+13050503 ,   // addi a0, a0, 0x30
+// hex_wait:
+03C35200 ,   // lbu  t1, 5(t0)
+13730302 ,   // andi t1, t1, 0x20
+E30C03FE ,   // beq  t1, x0, hex_wait
+2380A200 ,   // sb   a0, 0(t0)
+130FFFFF ,   // addi t5, t5, -1
+E31A0FFC ,   // bne  t5, x0, hex
+1305A000 ,   // addi a0, x0, 0x0A           ( LF )
+// lf_wait:
+03C35200 ,   // lbu  t1, 5(t0)
+13730302 ,   // andi t1, t1, 0x20
+E30C03FE ,   // beq  t1, x0, lf_wait
+2380A200 ,   // sb   a0, 0(t0)
+B7021000 ,   // lui  t0, 0x100              ( SiFive finisher 0x100000 )
+37330100 ,   // lui  t1, 0x13
+13033333 ,   // addi t1, t1, 0x333          ( 0x00013333 = FAIL -> exit 1 )
+23A06200 ,   // sw   t1, 0(t0)
+// spin:
+6F000000 ,   // jal  x0, spin               ( spin until QEMU exits )
+//        The statement is good, and s1 is just past its ';'
+// done:
+;
+
+// This file's comments are the `//` of lib/base.fam1, so it names that file,
+// and tools/famc puts it before this one.  The statement is down here
+// because only from here on is there a `use` for the core to read it with.
+use base::*;

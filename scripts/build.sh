@@ -63,7 +63,7 @@ pack() {
 }
 
 # famc OUT IN -- make OUT by compiling the fam program IN with tools/famc:
-# the core compiles it, after lib/use.fam (and lib/base.fam, which that
+# the core compiles it, after lib/use.fam1 (and lib/base.fam1, which that
 # names) and the files its `use` statements name.  Skipped if OUT is fresh.
 famc() {
         fc_files=$(tools/famc --list "$2") || exit 1
@@ -92,4 +92,4 @@ same	bin/fam0	fam0.seed
 compile bin/fam.uncomp	bin/fam0	src/fam.fam0
 compile bin/fampack	bin/fam0	src/fampack.fam0
 pack	bin/fam		bin/fam.uncomp
-famc	bin/test	src/test.fam
+famc	bin/test	src/test.fam1
