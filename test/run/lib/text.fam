@@ -1,0 +1,6 @@
+// macros for writing, for the tests
+use base::*;
+
+macro emit(c) { $c lit putc }
+macro say(chars...) { $chars...{ emit($chars) } }
+macro newline() { emit(10) }

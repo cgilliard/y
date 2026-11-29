@@ -1,0 +1,7 @@
+// an argument is not read until the body comes to it
+macro ignore(a) { ignored }
+macro twice(a) { $a $a }
+macro pass(a) { twice($a) }
+ignore(+ - * "never read")
+twice(x y)
+pass(pass(z))

@@ -1,0 +1,2 @@
+test/macro/err_fit_decimal.fam:1:12: error: 4294967296 does not fit in 32 bits
+exit 1

@@ -1,0 +1,2 @@
+test/macro/err_use_one_name.fam:1:5: error: a use statement names a file and something in it: file::name or file::*
+exit 1

@@ -1,0 +1,5 @@
+// calls inside calls: what a macro becomes is read again
+macro add(a, b) { $a $b plus }
+macro mul(a, b) { $a $b times }
+add(1, mul(2, add(3, 4)))
+mul(add(1, 2), add(3, 4))

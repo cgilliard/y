@@ -1,0 +1,2 @@
+test/macro/err_def_param.fam:1:9: error: expected a parameter's name
+exit 1

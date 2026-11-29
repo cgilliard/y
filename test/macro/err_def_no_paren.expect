@@ -1,0 +1,2 @@
+test/macro/err_def_no_paren.fam:1:9: error: expected '(' after the macro's name
+exit 1

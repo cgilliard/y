@@ -1,0 +1,5 @@
+// a .fam1 file may name a .fam file: the macro core reads that one, and
+// the core reads on after it
+use base::*;
+use words::*;
+init 4F lit putc 4B lit putc 0A lit putc bye

@@ -1,0 +1,5 @@
+// a number is written for fam: in hex
+0 9 10 255 65535 4294967295
+0x0 0xff 0xFF 0xdead_BEEF
+0b0 0b1010 0b1111_1111
+1_000_000

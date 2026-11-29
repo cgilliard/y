@@ -1,0 +1,11 @@
+// a program in the macro language: macros, and words of lib/base.fam1
+use base::*;
+use text::*;
+
+macro twice(x) { $x $x }
+
+init
+say(72, 105);
+twice(emit(33));
+newline();
+bye

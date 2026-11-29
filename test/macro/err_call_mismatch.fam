@@ -1,0 +1,2 @@
+macro f(a) { $a }
+f(x [ y )

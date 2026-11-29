@@ -1,0 +1,2 @@
+test/macro/err_call_wrong_closer.fam:2:5: error: expected ')' to close the '(' at 2:2
+exit 1

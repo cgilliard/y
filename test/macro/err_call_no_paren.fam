@@ -1,0 +1,2 @@
+macro f(a) { $a }
+x f y

@@ -1,0 +1,5 @@
+// { } and ; are nothing; the braces of a file must pair up
+a { b ; c { d } } ; e
+macro block(b) { begin $b end }
+block({ x; y })
+block({ { deep } })

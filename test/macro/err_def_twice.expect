@@ -1,0 +1,2 @@
+test/macro/err_def_twice.fam:2:7: error: macro 'f' is already defined
+exit 1

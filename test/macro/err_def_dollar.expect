@@ -1,0 +1,2 @@
+test/macro/err_def_dollar.fam:1:17: error: '$b' is not a parameter of this macro
+exit 1

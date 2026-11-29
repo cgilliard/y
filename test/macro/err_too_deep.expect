@@ -1,0 +1,2 @@
+test/macro/err_too_deep.fam:1:23: error: macro expansion is too deep (in macro 'again')
+exit 1

@@ -1,0 +1,2 @@
+test/macro/err_use_undefined.fam:1:11: error: 'nosuch' is not defined
+exit 1

@@ -1,0 +1,2 @@
+test/macro/err_use_no_end.fam:1:15: error: expected '::' or ';' in a use statement
+exit 1

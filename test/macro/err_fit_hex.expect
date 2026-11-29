@@ -1,0 +1,2 @@
+test/macro/err_fit_hex.fam:1:13: error: 0x1_0000_0000 does not fit in 32 bits
+exit 1

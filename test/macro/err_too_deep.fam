@@ -1,0 +1,2 @@
+macro again(x) { again($x) }
+again(1)

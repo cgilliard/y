@@ -1,0 +1,2 @@
+test/macro/err_def_param_after_comma.fam:1:12: error: expected a parameter's name
+exit 1

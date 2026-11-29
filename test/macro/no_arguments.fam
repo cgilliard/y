@@ -1,0 +1,7 @@
+// () is no argument, or the one argument of a macro that has one
+macro zero() { nothing }
+macro one(a) { begin $a end }
+zero()
+zero( )
+one()
+one(x)

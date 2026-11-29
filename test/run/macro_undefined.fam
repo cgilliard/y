@@ -1,0 +1,5 @@
+// a name that is no word of fam: found when the core comes to it
+use base::*;
+init
+nosuch
+bye

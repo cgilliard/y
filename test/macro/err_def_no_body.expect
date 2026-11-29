@@ -1,0 +1,2 @@
+test/macro/err_def_no_body.fam:1:12: error: expected '{' to begin the macro's body
+exit 1

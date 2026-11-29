@@ -1,0 +1,2 @@
+test/macro/err_in_body.fam:2:4: error: '+' has no meaning here
+exit 1

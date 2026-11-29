@@ -1,0 +1,2 @@
+test/macro/err_in_argument.fam:3:3: error: '+' has no meaning here
+exit 1

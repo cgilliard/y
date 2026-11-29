@@ -1,0 +1,3 @@
+macro f(a) { $a }
+macro g() { f }
+g() (1)

@@ -1,0 +1,2 @@
+test/macro/err_call_mismatch.fam:2:9: error: expected ']' to close the '[' at 2:5
+exit 1

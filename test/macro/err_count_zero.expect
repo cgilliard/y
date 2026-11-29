@@ -1,0 +1,2 @@
+test/macro/err_count_zero.fam:2:1: error: wrong number of arguments for macro 'f': expected 0, got 1
+exit 1

@@ -1,0 +1,4 @@
+// macros for other files to use
+use base::*;
+macro double(x) { $x $x }
+macro emit(c) { $c lit putc }

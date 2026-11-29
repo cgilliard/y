@@ -1,0 +1,2 @@
+test/macro/err_def_at_end.fam:2:1: error: expected a name after 'macro'
+exit 1

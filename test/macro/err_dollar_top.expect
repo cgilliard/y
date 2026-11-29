@@ -1,0 +1,2 @@
+test/macro/err_dollar_top.fam:1:3: error: '$b' is only allowed in a macro's body
+exit 1

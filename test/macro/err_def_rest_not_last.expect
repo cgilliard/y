@@ -1,0 +1,2 @@
+test/macro/err_def_rest_not_last.fam:1:15: error: only the last parameter can have '...'
+exit 1

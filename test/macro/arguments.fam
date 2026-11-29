@@ -1,0 +1,17 @@
+// arguments are split at the commas that are in no bracket
+macro show(a, b) { one $a two $b end }
+macro pick(a, b) { $b }
+macro block(a) { $a }
+show(x, y)
+show(x y z, w)
+show(a, show(b, c))
+show(, y)
+show(x, )
+show(, )
+show(x /* , not this one */, y)
+show({ x; y }, z)
+pick((p, q), r)
+pick([p, q], r)
+pick({ p, q }, r)
+pick(p, show(q, r))
+block({ show(x, y) })

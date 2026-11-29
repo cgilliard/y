@@ -1,0 +1,2 @@
+test/macro/err_call_no_paren.fam:2:3: error: expected '(' after macro 'f'
+exit 1

@@ -1,0 +1,2 @@
+test/macro/err_unmatched_brace.fam:1:9: error: unmatched '}'
+exit 1

@@ -1,36 +1,202 @@
-// famfile  ( C: -- )   COMPILE-TIME: the macro core.  It reads a .fam file,
-//        the macro language of doc/macro-core.md, where the fam core would
-//        read low-level fam.
+// fam:  ( C: -- )   COMPILE-TIME: the macro core.  It reads a .fam file, the
+//        macro language of doc/macro-core.md, where the fam core would read
+//        low-level fam; expands its macros; and gives the fam core what the
+//        file has become, as low-level fam, to compile.
 //
 //        tools/famc puts a line before a .fam file in the input:
-//            famfile M LENGTH NAME
+//            fam: M LENGTH NAME
 //        M is one letter, what to do with the file; LENGTH is how many
 //        bytes it has, in decimal; NAME is the file's name, for messages,
 //        and is the rest of the line.  The file's LENGTH bytes come after
-//        the line's end.  This word reads them all, and leaves the source
-//        cursor (s1) just past them.
+//        the line's end.  M is one of
+//            c   compile: read the file, and leave what it has become for
+//                the fam core to read next, before what comes after the
+//                file in the input
+//            e   expand: write what the file has become, and end the
+//                compiler with exit code 0 (`tools/famc --expand`)
+//            t   tokens: write the file's tokens, one a line, as
+//                LINE:COLUMN KIND TEXT, and end the compiler with exit
+//                code 0 (`tools/famc --tokens`).  KIND is ident, number,
+//                string, char, punct or param.
 //
-//        What it can do so far is M = t: write the file's tokens, one a
-//        line, and end the compiler with exit code 0:
-//            LINE:COLUMN KIND TEXT
-//        where KIND is ident, number, string, char, punct or param, and
-//        TEXT is the token as it is written.  (That is `tools/famc
-//        --tokens`.)
+//        What a file becomes: each macro call is replaced by the macro's
+//        body with the arguments in it, and that is read again, until no
+//        macro call is left.  Then a name is a word of fam, a number is
+//        that number as fam writes it (in hex), and `{` `}` `;` are
+//        nothing.  For c, a name NAME is written as
+//            fam: i ADDRESS NAME
+//        ADDRESS being where the name is in the input (8 hex digits): this
+//        word again, which, when the fam core comes to it, sees that NAME
+//        is defined -- by then, whatever the file defines before it is --
+//        and leaves NAME for the fam core to read.
 //
-//        What is wrong in the file is reported, the first thing only, as
+//        What is wrong in a file is reported, the first thing only, as
 //            NAME:LINE:COLUMN: error: MESSAGE
 //        and ends the compiler with exit code 1.  Lines and columns count
-//        from 1, and a column is a byte.
+//        from 1, and a column is a byte.  The place is where what is wrong
+//        is written: in a macro's body, or in a call's argument, if it is
+//        there.
 //
-//        An :I word.  It clobbers t0-t6 and a0-a7.  While it reads:
-//            a7 = the UART                  a6 = the file's name (ends at LF)
-//            a5 = the file's first byte     a4 = just past its last
-//            a3 = the next byte to read     a2 = where the token began
-//        There is no jalr here, as nowhere in fam: the one piece of code
-//        that is come back from, print_pos, is told where to go next in t6.
+//        Memory.  The macro core keeps what it knows in the library's heap
+//        (gp, which the fam core leaves to its library): on its first call
+//        it takes the heap's start for itself --
+//            1 KiB     its return-id stack (below)
+//            1 KiB     its variables, and the files it has read (64 at most)
+//            1 MiB     the macros
+//            256 KiB   the expansion stack: what is being read, innermost
+//                      last (a file, a macro's body, an argument), and the
+//                      arguments of each macro call being expanded
+//        -- and so must be the first to use that heap.  After that, what
+//        each file becomes is written at gp, and stays there.
+//
+//        Registers.  An :I word; it clobbers t0-t6 and a0-a7.
+//            a7 = its variables (S_...)      a6 = its return-id stack
+//            a5 = what is being read (a frame, F_...)
+//            a3 = the next byte to read      a4 = where what is read ends
+//            a2 = where the token began      a0 = the token's kind
+//        It uses sp, the compile-time data stack, for the brackets that are
+//        open, and leaves it as it was.
+//
+//        There is no jalr here, as nowhere in fam.  A piece of code that is
+//        come back from is gone to with CALL, which pushes a number for the
+//        place on the return-id stack, and comes back with RET, which goes
+//        to `dispatch`: that pops the number and jumps to its place.  (As
+//        in src/fam.S.)  CALL and RET use t5 and t6.
 //
 //        This is written in lib/macro.S; tools/s2fam1.py makes
 //        lib/macro.fam1 from it.
+
+// .altmacro
+
+// The library's heap, from the name table's base (s7): STACK_TOP and
+// LIB_HEAP of src/fam.S.
+// .equ    LIB_START, 0x710000
+// .equ    LIB_END,   0x1710000
+
+// .equ    RSTACK,     0x400               # the return-id stack, below the variables
+// .equ    MAGIC,      0x4D4D4146          # "FAMM": the variables are set up
+
+// The variables, from a7.
+// .equ    S_MAGIC,     0
+// .equ    S_NFILES,    4                  # how many files are in S_FILES
+// .equ    S_MACROS,    8                  # the macro defined last (they are a list)
+// .equ    S_ARENA,     12                 # where the next macro goes
+// .equ    S_ARENA_END, 16
+// .equ    S_XBASE,     20                 # the expansion stack: its start,
+// .equ    S_XFREE,     24                 # its first free byte,
+// .equ    S_XEND,      28                 # and its end
+// .equ    S_OUT,       32                 # where what the file becomes starts
+// .equ    S_MODE,      36                 # the M of the line before the file
+// .equ    S_BRACE,     40                 # sp when no brace of the file is open
+// .equ    S_FSTART,    44                 # the file's first byte
+// .equ    S_M,         48                 # the macro being called or defined
+// .equ    S_CALLPOS,   52                 # where the call or definition begins
+// for a message:
+// .equ    S_T0,        56                 # \2: the text from here
+// .equ    S_T1,        60                 #     to here
+// .equ    S_N1,        64                 # \3: a number
+// .equ    S_N2,        68                 # \4: a number
+// .equ    S_POS2,      72                 # \5: a place, written LINE:COLUMN
+// .equ    S_BYTE,      76                 # \1: a byte
+// to keep things in across a CALL:
+// .equ    S_V1,        80
+// .equ    S_V2,        84
+// .equ    S_V3,        88
+// .equ    S_V4,        92
+// .equ    S_V5,        96
+// .equ    S_V6,        100
+// .equ    S_E1,        104                # (error's own)
+// .equ    S_E2,        108
+// .equ    S_E3,        112
+// .equ    S_E4,        116                # (print_pos's own)
+// .equ    S_V7,        120
+// .equ    S_V8,        124
+// .equ    S_FILES,     128                # the files: name, first byte, end
+// .equ    MAX_FILES,   64
+// .equ    S_ARENA_BASE, 0x400
+// .equ    ARENA_SIZE,  0x100000
+// .equ    X_SIZE,      0x40000
+// .equ    STATE_SIZE,  0x400 + ARENA_SIZE + X_SIZE
+
+// A frame of the expansion stack: something being read.
+// .equ    F_PREV,      0                  # the frame it was come to from (0: the file)
+// .equ    F_BASE,      4                  # the stack's first free byte before it
+// .equ    F_CUR,       8                  # where reading it has got to (when not in a3)
+// .equ    F_END,       12
+// .equ    F_ENV,       16                 # the call whose parameters its $names are
+// .equ    F_REP,       20                 # for a $x...{ } block: the block's start,
+// .equ    F_REPENV,    24                 # the call whose arguments it is for each of,
+// .equ    F_REPI,      28                 # and which of them is next
+// .equ    F_SIZE,      32
+
+// A call, on the expansion stack before the frame of its macro's body.
+// .equ    R_MACRO,     0
+// .equ    R_NARGS,     4
+// .equ    R_ARGS,      8                  # the arguments, 16 bytes each:
+// .equ    A_START,     0                  #   where it starts,
+// .equ    A_END,       4                  #   where it ends,
+// .equ    A_ENV,       8                  #   and the call that its $names are of
+// .equ    A_SIZE,      16
+
+// A macro.
+// .equ    M_NEXT,      0
+// .equ    M_NAME,      4
+// .equ    M_LEN,       8
+// .equ    M_NPARAMS,   12
+// .equ    M_VAR,       16                 # 1 if the last parameter has ...
+// .equ    M_BODY,      20
+// .equ    M_BODYEND,   24
+// .equ    M_PARAMS,    28                 # the parameters: name and length of each
+
+// The kinds of token.
+// .equ    K_END,       0
+// .equ    K_IDENT,     1
+// .equ    K_NUMBER,    2
+// .equ    K_STRING,    3
+// .equ    K_CHAR,      4
+// .equ    K_PUNCT,     5
+// .equ    K_PARAM,     6
+
+// CALL target -- go to target, to come back here at its RET.
+// .set    N_CALLS, 0
+// .macro EMIT_CALL id, target
+// addi    a6, a6, -4
+// addi    t6, a7, -RSTACK
+// bltu    a6, t6, fatal_internal      # too many CALLs deep
+// li      t6, \id
+// sw      t6, 0(a6)
+// j       \target
+// Lret_\id:
+// .endm
+// .macro CALL target
+// EMIT_CALL %N_CALLS, \target
+// .set    N_CALLS, N_CALLS + 1
+// .endm
+// .macro RET
+// j       dispatch
+// .endm
+
+// BST lo, hi -- jump to the place of the CALL whose number is in t6, which
+// is from lo to hi: a search, halving.
+// .macro BST lo, hi
+// .if \lo > \hi
+// j       fatal_internal
+// .else
+// .if \lo == \hi
+// j   Lret_\lo
+// .else
+// BST_NODE %((\lo + \hi) / 2), \lo, \hi
+// .endif
+// .endif
+// .endm
+// .macro BST_NODE mid, lo, hi
+// li      t5, \mid
+// beq     t6, t5, Lret_\mid
+// blt     t6, t5, Lleft_\mid
+// BST     %(\mid + 1), \hi
+// Lleft_\mid:
+// BST     \lo, %(\mid - 1)
+// .endm
 
 // LA reg, label -- reg = the address of label, wherever this code is.
 // .macro LA reg, label
@@ -40,33 +206,64 @@
 // addi    \reg, \reg, %lo(_la_off\@)
 // .endm
 
-// PUTC reg -- write the byte in reg to the UART.  Clobbers a1.
+// PUTC reg -- write the byte in reg to the UART.  Clobbers t3, t4.
 // .macro PUTC reg
+// lui     t4, 0x10000                 # UART base 0x10000000
 // _pc\@:
-// lbu     a1, 5(a7)                   # LSR
-// andi    a1, a1, 0x20                # THR-empty bit
-// beqz    a1, _pc\@
-// sb      \reg, 0(a7)
+// lbu     t3, 5(t4)                   # LSR
+// andi    t3, t3, 0x20                # THR-empty bit
+// beqz    t3, _pc\@
+// sb      \reg, 0(t4)
 // .endm
 
-// PUTS -- write the bytes at t5, up to a 0.  Clobbers t0, t5, a1.
-// .macro PUTS
-// _ps\@:
-// lbu     t0, 0(t5)
-// beqz    t0, _ps_end\@
-// PUTC    t0
-// addi    t5, t5, 1
-// j       _ps\@
-// _ps_end\@:
+// OUT reg -- the byte in reg is the next of what the file becomes.
+// .macro OUT reg
+// sb      \reg, 0(gp)
+// addi    gp, gp, 1
+// .endm
+
+// CHECK_OUT -- stop if the heap has not 64 bytes left.  Clobbers t0.
+// .macro CHECK_OUT
+// li      t0, LIB_END - 64
+// add     t0, s7, t0
+// bltu    t0, gp, fatal_memory
 // .endm
 
 // ERROR message, where -- report the message, at the byte the register
-// `where` points to, and stop.  A byte of value 1 in the message is
-// replaced by the byte in t1.
+// `where` points to, and stop.  In the message a byte of value 1 is replaced
+// by the byte in t1, and 2 to 5 by what is in S_T0 to S_POS2.
 // .macro ERROR message, where
 // mv      t2, \where
 // LA      t0, \message
 // j       error
+// .endm
+
+// ERROR_TOKEN message -- the same, at the token [a2, a3), which is the text
+// for the message too.
+// .macro ERROR_TOKEN message
+// sw      a2, S_T0(a7)
+// sw      a3, S_T1(a7)
+// ERROR   \message, a2
+// .endm
+
+// FATAL message -- write the message, and stop: for what is not about any
+// place in a file.
+// .macro FATAL message
+// LA      a1, \message
+// j       fatal
+// .endm
+
+// NOT_PUNCT byte, no -- go to `no` unless the token is the punctuator that
+// is that one byte.  Clobbers t0, t1; t0 is the token's first byte after.
+// .macro NOT_PUNCT byte, no
+// li      t0, K_PUNCT
+// bne     a0, t0, \no
+// sub     t0, a3, a2
+// li      t1, 1
+// bne     t0, t1, \no
+// lbu     t0, 0(a2)
+// li      t1, \byte
+// bne     t0, t1, \no
 // .endm
 
 // IS_NAME reg, yes -- go to `yes` if the byte in reg can be in a name: a
@@ -93,20 +290,62 @@
 // beq     \reg, t1, \yes
 // .endm
 
-:I famfile
-// famfile:
-B7080010 ,   // lui  a7, 0x10000            ( UART base 0x10000000 )
+:I fam:
+// entry:
+B7027100 ,   // li   t0, LIB_START + RSTACK
+93820240 ,   //   +
+B3885B00 ,   // add  a7, s7, t0             ( the variables are always here )
+13880800 ,   // mv   a6, a7                 ( no CALL yet )
+83A20800 ,   // lw   t0, S_MAGIC(a7)
+37434D4D ,   // li   t1, MAGIC
+13036314 ,   //   +
+638E6204 ,   // beq  t0, t1, ready
+// The first time: take the heap's start, which must not have been taken.
+B7027100 ,   // li   t0, LIB_START
+B3825B00 ,   // add  t0, s7, t0
+63845100 ,   // bne  gp, t0, fatal_first
+6F105072 ,   //   +
+37131400 ,   // li   t1, RSTACK + STATE_SIZE
+13030380 ,   //   +
+B3816100 ,   // add  gp, gp, t1
+37434D4D ,   // li   t1, MAGIC
+13036314 ,   //   +
+23A06800 ,   // sw   t1, S_MAGIC(a7)
+23A20800 ,   // sw   zero, S_NFILES(a7)
+23A40800 ,   // sw   zero, S_MACROS(a7)
+93020040 ,   // li   t0, S_ARENA_BASE
+B3825800 ,   // add  t0, a7, t0
+23A65800 ,   // sw   t0, S_ARENA(a7)
+37031000 ,   // li   t1, ARENA_SIZE
+B3826200 ,   // add  t0, t0, t1
+23A85800 ,   // sw   t0, S_ARENA_END(a7)
+23AA5800 ,   // sw   t0, S_XBASE(a7)
+37030400 ,   // li   t1, X_SIZE
+B3826200 ,   // add  t0, t0, t1
+23AE5800 ,   // sw   t0, S_XEND(a7)
+// ready:
+93823400 ,   // addi t0, s1, 3
+63E42201 ,   // bgeu t0, s2, bad_marker
+6F10506C ,   //   +
+83C21400 ,   // lbu  t0, 1(s1)              ( the M )
+23A25802 ,   // sw   t0, S_MODE(a7)
+13039006 ,   // li   t1, 'i'
+638E621E ,   // beq  t0, t1, name_check
+13033006 ,   // li   t1, 'c'
+638C6200 ,   // beq  t0, t1, marker
+13035006 ,   // li   t1, 'e'
+63886200 ,   // beq  t0, t1, marker
+13034007 ,   // li   t1, 't'
+63846200 ,   // bne  t0, t1, bad_marker
+6F109069 ,   //   +
 
 // The rest of the line: " M LENGTH NAME" and its LF.
-93823400 ,   // addi t0, s1, 3
-63F8227D ,   // bgeu t0, s2, bad_marker
-83C21400 ,   // lbu  t0, 1(s1)
-13034007 ,   // li   t1, 't'
-6392627C ,   // bne  t0, t1, bad_marker     ( only the tokens, so far )
+// marker:
 93863400 ,   // addi a3, s1, 3
 13070000 ,   // li   a4, 0                  ( the length, a digit at a time )
 // length:
-63FC267B ,   // bgeu a3, s2, bad_marker
+63E42601 ,   // bgeu a3, s2, bad_marker
+6F109068 ,   //   +
 83C20600 ,   // lbu  t0, 0(a3)
 938202FD ,   // addi t0, t0, -'0'
 1303A000 ,   // li   t1, 10
@@ -116,24 +355,1624 @@ B7080010 ,   // lui  a7, 0x10000            ( UART base 0x10000000 )
 33076700 ,   // add  a4, a4, t1             ( ten times it )
 33075700 ,   // add  a4, a4, t0
 93861600 ,   // addi a3, a3, 1
-6FF09FFD ,   // j    length
+6FF05FFD ,   // j    length
 // length_end:
-13881600 ,   // addi a6, a3, 1              ( the name, after the space )
-93060800 ,   // mv   a3, a6
+13861600 ,   // addi a2, a3, 1              ( the name, after the space )
+93060600 ,   // mv   a3, a2
 // name_end:
-63F22679 ,   // bgeu a3, s2, bad_marker
+63E42601 ,   // bgeu a3, s2, bad_marker
+6F101065 ,   //   +
 83C20600 ,   // lbu  t0, 0(a3)
 93861600 ,   // addi a3, a3, 1
 1303A000 ,   // li   t1, '\n'
-E39862FE ,   // bne  t0, t1, name_end
-93870600 ,   // mv   a5, a3                 ( the file starts after the LF )
-3387E700 ,   // add  a4, a5, a4             ( and ends LENGTH bytes on )
-6364E976 ,   // bltu s2, a4, bad_marker     ( which the input must have )
-93040700 ,   // mv   s1, a4                 ( where the fam core reads on from )
+E39662FE ,   // bne  t0, t1, name_end
+3387E600 ,   // add  a4, a3, a4             ( the file is from a3 to a4, )
+6374E900 ,   // bltu s2, a4, bad_marker     ( which the input must have )
+6F105063 ,   //   +
+23A6D802 ,   // sw   a3, S_FSTART(a7)
+83A24800 ,   // lw   t0, S_NFILES(a7)       ( one more file )
+13030004 ,   // li   t1, MAX_FILES
+63E46200 ,   // bgeu t0, t1, fatal_files
+6F109063 ,   //   +
+13933200 ,   // slli t1, t0, 3
+93932200 ,   // slli t2, t0, 2
+33037300 ,   // add  t1, t1, t2             ( 12 bytes for each )
+33836800 ,   // add  t1, a7, t1
+2320C308 ,   // sw   a2, S_FILES(t1)
+2322D308 ,   // sw   a3, S_FILES+4(t1)
+2324E308 ,   // sw   a4, S_FILES+8(t1)
+93821200 ,   // addi t0, t0, 1
+23A25800 ,   // sw   t0, S_NFILES(a7)
+83A24802 ,   // lw   t0, S_MODE(a7)
+13034007 ,   // li   t1, 't'
+6392621E ,   // bne  t0, t1, compile
 
-// next: the next token, after any whitespace and comments.
-// next:
-63FAE656 ,   // bgeu a3, a4, finish
+// tokens: write each token of the file, as "LINE:COLUMN KIND TEXT".
+// tokens:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F105063 ,   //   +
+930F0000 ,   //   +
+2320F801 ,   //   +
+6F104055 ,   //   +
+63140500 ,   // beqz a0, exit_ok
+6F10D067 ,   //   +
+23A8A804 ,   // sw   a0, S_V1(a7)
+93030600 ,   // mv   t2, a2
+83A2C802 ,   // lw   t0, S_FSTART(a7)
+1308C8FF ,   // CALL print_pos
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F105060 ,   //   +
+930F1000 ,   //   +
+2320F801 ,   //   +
+6F10D02A ,   //   +
+93020002 ,   // li   t0, ' '
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+83A20805 ,   // lw   t0, S_V1(a7)
+97250000 ,   // LA   a1, k_ident
+93856518 ,   //   +
+13031000 ,   // li   t1, K_IDENT
+63866204 ,   // beq  t0, t1, tokens_kind
+97250000 ,   // LA   a1, k_number
+9385C517 ,   //   +
+13032000 ,   // li   t1, K_NUMBER
+638E6202 ,   // beq  t0, t1, tokens_kind
+97250000 ,   // LA   a1, k_string
+93853517 ,   //   +
+13033000 ,   // li   t1, K_STRING
+63866202 ,   // beq  t0, t1, tokens_kind
+97250000 ,   // LA   a1, k_char
+9385A516 ,   //   +
+13034000 ,   // li   t1, K_CHAR
+638E6200 ,   // beq  t0, t1, tokens_kind
+97250000 ,   // LA   a1, k_punct
+9385F515 ,   //   +
+13035000 ,   // li   t1, K_PUNCT
+63866200 ,   // beq  t0, t1, tokens_kind
+97250000 ,   // LA   a1, k_param
+93855515 ,   //   +
+// tokens_kind:
+1308C8FF ,   // CALL puts
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F105057 ,   //   +
+930F2000 ,   //   +
+2320F801 ,   //   +
+6F101017 ,   //   +
+93020002 ,   // li   t0, ' '
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93050600 ,   // mv   a1, a2
+13830600 ,   // mv   t1, a3
+1308C8FF ,   // CALL put_span
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F109053 ,   //   +
+930F3000 ,   //   +
+2320F801 ,   //   +
+6F10D015 ,   //   +
+9302A000 ,   // li   t0, '\n'
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+6FF01FED ,   // j    tokens
+
+// name_check: "fam: i ADDRESS NAME".  NAME is to be a word of fam now; it is
+// left for the fam core to read.
+// name_check:
+9382C400 ,   // addi t0, s1, 12
+63E42201 ,   // bgeu t0, s2, bad_marker
+6F10104B ,   //   +
+93823400 ,   // addi t0, s1, 3
+13038000 ,   // li   t1, 8
+93030000 ,   // li   t2, 0                  ( the address, a hex digit at a time )
+// name_check_digit:
+03CE0200 ,   // lbu  t3, 0(t0)
+130E0EFD ,   // addi t3, t3, -'0'
+930EA000 ,   // li   t4, 10
+6364DE01 ,   // bltu t3, t4, name_check_09
+130E9EFF ,   // addi t3, t3, -7             ( A-F )
+// name_check_09:
+93934300 ,   // slli t2, t2, 4
+B3E3C301 ,   // or   t2, t2, t3
+93821200 ,   // addi t0, t0, 1
+1303F3FF ,   // addi t1, t1, -1
+E31E03FC ,   // bnez t1, name_check_digit
+23AC7804 ,   // sw   t2, S_V3(a7)
+9384B400 ,   // addi s1, s1, 11             ( the fam core reads on from the name )
+93821400 ,   // addi t0, s1, 1
+13830200 ,   // mv   t1, t0
+// name_check_end:
+637C2301 ,   // bgeu t1, s2, name_check_have
+034E0300 ,   // lbu  t3, 0(t1)
+930E1002 ,   // li   t4, ' ' + 1
+6366DE01 ,   // bltu t3, t4, name_check_have( whitespace )
+13031300 ,   // addi t1, t1, 1
+6FF0DFFE ,   // j    name_check_end
+// name_check_have:
+23AC5802 ,   // sw   t0, S_T0(a7)
+23AE6802 ,   // sw   t1, S_T1(a7)
+33035340 ,   // sub  t1, t1, t0
+1308C8FF ,   // CALL fam_defined
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10D048 ,   //   +
+930F4000 ,   //   +
+2320F801 ,   //   +
+6F100031 ,   //   +
+63040500 ,   // bnez a0, done
+6F20C060 ,   //   +
+83A38805 ,   // lw   t2, S_V3(a7)
+93830300 ,   // ERROR m_undefined, t2
+97220000 ,   //   +
+93821219 ,   //   +
+6F10101D ,   //   +
+
+// compile: read the file [a3, a4), and write what it becomes at gp.
+// compile:
+83AE4801 ,   // lw   t4, S_XBASE(a7)        ( the first frame: the file )
+23A00E00 ,   // sw   zero, F_PREV(t4)
+23A2DE01 ,   // sw   t4, F_BASE(t4)
+23A4DE00 ,   // sw   a3, F_CUR(t4)
+23A6EE00 ,   // sw   a4, F_END(t4)
+23A80E00 ,   // sw   zero, F_ENV(t4)
+23AA0E00 ,   // sw   zero, F_REP(t4)
+93820E02 ,   // addi t0, t4, F_SIZE
+23AC5800 ,   // sw   t0, S_XFREE(a7)
+93870E00 ,   // mv   a5, t4
+23A42802 ,   // sw   sp, S_BRACE(a7)
+23A03802 ,   // sw   gp, S_OUT(a7)
+
+// main: the next token of what is being read, and what to do about it.
+// main:
+1308C8FF ,   // CALL token
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F105042 ,   //   +
+930F5000 ,   //   +
+2320F801 ,   //   +
+6F10800E ,   //   +
+63140500 ,   // beqz a0, file_end
+6F10C005 ,   //   +
+93021000 ,   // li   t0, K_IDENT
+630A5502 ,   // beq  a0, t0, main_ident
+93022000 ,   // li   t0, K_NUMBER
+63065516 ,   // beq  a0, t0, main_number
+93026000 ,   // li   t0, K_PARAM
+63025538 ,   // beq  a0, t0, main_param
+93025000 ,   // li   t0, K_PUNCT
+630A552C ,   // beq  a0, t0, main_punct
+// no_meaning:
+23ACC802 ,   // ERROR_TOKEN m_meaning
+23AED802 ,   //   +
+93030600 ,   //   +
+97220000 ,   //   +
+9382D20E ,   //   +
+6F105014 ,   //   +
+
+// A name: `macro` or `use` (in a file, not in what a macro became); a
+// macro, to call; or a word of fam.
+// main_ident:
+83A20700 ,   // lw   t0, F_PREV(a5)
+639A0204 ,   // bnez t0, main_name
+97230000 ,   // LA   t2, s_macro
+938383F6 ,   //   +
+1308C8FF ,   // CALL is_word
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10903B ,   //   +
+930F6000 ,   //   +
+2320F801 ,   //   +
+6F104017 ,   //   +
+E310051C ,   // bnez a0, define
+97230000 ,   // LA   t2, s_use
+938363F4 ,   //   +
+1308C8FF ,   // CALL is_word
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F101039 ,   //   +
+930F7000 ,   //   +
+2320F801 ,   //   +
+6F10C014 ,   //   +
+E3180564 ,   // bnez a0, use
+// main_name:
+1308C8FF ,   // CALL find_macro
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F101037 ,   //   +
+930F8000 ,   //   +
+2320F801 ,   //   +
+6F10C015 ,   //   +
+639C0556 ,   // bnez a1, call
+B382C640 ,   // sub  t0, a3, a2
+13038000 ,   // li   t1, 8
+6364530A ,   // bltu t1, t0, undefined      ( longer than a word of fam can be )
+B7027101 ,   // CHECK_OUT
+938202FC ,   //   +
+B3825B00 ,   //   +
+63F43200 ,   //   +
+6F10D031 ,   //   +
+83A24802 ,   // lw   t0, S_MODE(a7)
+13035006 ,   // li   t1, 'e'
+63806206 ,   // beq  t0, t1, main_name_text
+17230000 ,   // LA   t1, s_check            ( "fam: i " )
+130363ED ,   //   +
+// main_name_check:
+83420300 ,   // lbu  t0, 0(t1)
+638A0200 ,   // beqz t0, main_name_address
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+13031300 ,   // addi t1, t1, 1
+6FF0DFFE ,   // j    main_name_check
+// main_name_address:
+93020600 ,   // mv   t0, a2                 ( where the name is, as 8 hex digits )
+13038000 ,   // li   t1, 8
+// main_name_digit:
+93D3C201 ,   // srli t2, t0, 28
+93924200 ,   // slli t0, t0, 4
+130EA000 ,   // li   t3, 10
+63E4C301 ,   // bltu t2, t3, main_name_09
+93837300 ,   // addi t2, t2, 7              ( A-F )
+// main_name_09:
+93830303 ,   // addi t2, t2, '0'
+23807100 ,   // OUT  t2
+93811100 ,   //   +
+1303F3FF ,   // addi t1, t1, -1
+E31E03FC ,   // bnez t1, main_name_digit
+93020002 ,   // li   t0, ' '
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+// main_name_text:
+93020600 ,   // mv   t0, a2
+// main_name_byte:
+03C30200 ,   // lbu  t1, 0(t0)
+23806100 ,   // OUT  t1
+93811100 ,   //   +
+93821200 ,   // addi t0, t0, 1
+E398D2FE ,   // bne  t0, a3, main_name_byte
+9302A000 ,   // li   t0, '\n'
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+6FF01FE8 ,   // j    main
+// undefined:
+23ACC802 ,   // ERROR_TOKEN m_undefined
+23AED802 ,   //   +
+93030600 ,   //   +
+97220000 ,   //   +
+938252FC ,   //   +
+6F105000 ,   //   +
+
+// A number: its value, as fam writes numbers (in hex, the letters capital).
+// a1 = the value so far, t0 = the next byte of the token.
+// main_number:
+93020600 ,   // mv   t0, a2
+93050000 ,   // li   a1, 0
+03C30200 ,   // lbu  t1, 0(t0)
+93030003 ,   // li   t2, '0'
+63107302 ,   // bne  t1, t2, number_decimal
+93831200 ,   // addi t2, t0, 1
+63FCD300 ,   // bgeu t2, a3, number_decimal ( 0 alone )
+03C31200 ,   // lbu  t1, 1(t0)
+93038007 ,   // li   t2, 'x'
+630C7304 ,   // beq  t1, t2, number_hex
+93032006 ,   // li   t2, 'b'
+630E7308 ,   // beq  t1, t2, number_binary
+// number_decimal:
+63F2D20E ,   // bgeu t0, a3, number_out
+03C30200 ,   // lbu  t1, 0(t0)
+93821200 ,   // addi t0, t0, 1
+9303F005 ,   // li   t2, '_'
+E30873FE ,   // beq  t1, t2, number_decimal
+130303FD ,   // addi t1, t1, -'0'
+9303A000 ,   // li   t2, 10
+E37E73E4 ,   // bgeu t1, t2, no_meaning     ( a suffix: nothing here knows any )
+B7A39919 ,   // li   t2, 429496729          ( ten times more than this is too much, )
+93839399 ,   //   +
+63E2B30A ,   // bltu t2, a1, number_large
+63967500 ,   // bne  a1, t2, number_decimal_add
+130E6000 ,   // li   t3, 6                  ( and ten times this and 6 is )
+637CC309 ,   // bgeu t1, t3, number_large
+// number_decimal_add:
+93933500 ,   // slli t2, a1, 3
+93951500 ,   // slli a1, a1, 1
+B3857500 ,   // add  a1, a1, t2
+B3856500 ,   // add  a1, a1, t1
+6FF09FFB ,   // j    number_decimal
+// number_hex:
+93822200 ,   // addi t0, t0, 2
+// number_hex_next:
+63FAD208 ,   // bgeu t0, a3, number_out
+03C30200 ,   // lbu  t1, 0(t0)
+93821200 ,   // addi t0, t0, 1
+9303F005 ,   // li   t2, '_'
+E30873FE ,   // beq  t1, t2, number_hex_next
+130E03FD ,   // addi t3, t1, -'0'
+9303A000 ,   // li   t2, 10
+636C7E00 ,   // bltu t3, t2, number_hex_add
+136E0302 ,   // ori  t3, t1, 0x20
+130EFEF9 ,   // addi t3, t3, -'a'
+93036000 ,   // li   t2, 6
+E37E7EDE ,   // bgeu t3, t2, no_meaning     ( a suffix )
+130EAE00 ,   // addi t3, t3, 10
+// number_hex_add:
+93D3C501 ,   // srli t2, a1, 28
+63920304 ,   // bnez t2, number_large
+93954500 ,   // slli a1, a1, 4
+B3E5C501 ,   // or   a1, a1, t3
+6FF0DFFB ,   // j    number_hex_next
+// number_binary:
+93822200 ,   // addi t0, t0, 2
+// number_binary_next:
+63F4D204 ,   // bgeu t0, a3, number_out
+03C30200 ,   // lbu  t1, 0(t0)
+93821200 ,   // addi t0, t0, 1
+9303F005 ,   // li   t2, '_'
+E30873FE ,   // beq  t1, t2, number_binary_next
+130303FD ,   // addi t1, t1, -'0'
+93032000 ,   // li   t2, 2
+E37073DC ,   // bgeu t1, t2, no_meaning     ( a suffix )
+63C80500 ,   // bltz a1, number_large
+93951500 ,   // slli a1, a1, 1
+B3E56500 ,   // or   a1, a1, t1
+6FF05FFD ,   // j    number_binary_next
+// number_large:
+23ACC802 ,   // ERROR_TOKEN m_fit
+23AED802 ,   //   +
+93030600 ,   //   +
+97220000 ,   //   +
+938242EC ,   //   +
+6F10006F ,   //   +
+// number_out:
+B7027101 ,   // CHECK_OUT
+938202FC ,   //   +
+B3825B00 ,   //   +
+63F43200 ,   //   +
+6F10D014 ,   //   +
+13038000 ,   // li   t1, 8                  ( 8 hex digits, less the zeros before )
+93030000 ,   // li   t2, 0                  ( t2 = 0 until a digit is written )
+// number_digit:
+93D2C501 ,   // srli t0, a1, 28
+93954500 ,   // slli a1, a1, 4
+1303F3FF ,   // addi t1, t1, -1
+B3E35300 ,   // or   t2, t2, t0
+133E1300 ,   // seqz t3, t1
+336E7E00 ,   // or   t3, t3, t2             ( (the last digit always) )
+E3040EFE ,   // beqz t3, number_digit
+130EA000 ,   // li   t3, 10
+63E4C201 ,   // bltu t0, t3, number_09
+93827200 ,   // addi t0, t0, 7              ( A-F )
+// number_09:
+93820203 ,   // addi t0, t0, '0'
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+E31603FC ,   // bnez t1, number_digit
+93020002 ,   // li   t0, ' '
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+6FF01FCF ,   // j    main
+
+// A punctuator.  ; { } are nothing -- but the braces of a file must pair
+// up (those of a macro's body and of an argument already do).  Nothing else
+// has a meaning.
+// main_punct:
+B382C640 ,   // sub  t0, a3, a2
+13031000 ,   // li   t1, 1
+E39462D2 ,   // bne  t0, t1, no_meaning
+83420600 ,   // lbu  t0, 0(a2)
+1303B003 ,   // li   t1, ';'
+638C6204 ,   // beq  t0, t1, main_semicolon
+1303B007 ,   // li   t1, '{'
+638A6202 ,   // beq  t0, t1, main_open
+13039002 ,   // li   t1, ')'
+63866206 ,   // beq  t0, t1, unmatched
+1303D005 ,   // li   t1, ']'
+63826206 ,   // beq  t0, t1, unmatched
+1303D007 ,   // li   t1, '}'
+E39E62CE ,   // bne  t0, t1, no_meaning
+83A20700 ,   // lw   t0, F_PREV(a5)
+E39802CA ,   // bnez t0, main
+83A28802 ,   // lw   t0, S_BRACE(a7)
+63065104 ,   // beq  sp, t0, unmatched
+13014100 ,   // addi sp, sp, 4
+6FF01FCA ,   // j    main
+// main_open:
+83A20700 ,   // lw   t0, F_PREV(a5)
+E39C02C8 ,   // bnez t0, main
+1301C1FF ,   // addi sp, sp, -4
+63749101 ,   // bltu sp, s9, fatal_brackets
+6F10500A ,   //   +
+2320C100 ,   // sw   a2, 0(sp)
+6FF05FC8 ,   // j    main
+// main_semicolon:
+B7027101 ,   // CHECK_OUT
+938202FC ,   //   +
+B3825B00 ,   //   +
+63F43200 ,   //   +
+6F10D007 ,   //   +
+9302A000 ,   // li   t0, '\n'
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+6FF01FC6 ,   // j    main
+// unmatched:
+23ACC802 ,   // ERROR_TOKEN m_unmatched
+23AED802 ,   //   +
+93030600 ,   //   +
+97220000 ,   //   +
+938222DD ,   //   +
+6F10405E ,   //   +
+
+// A parameter, $x: read the argument that is its, next.  If `...` and a
+// block come after it, read the block once for each argument that is left.
+// main_param:
+83A20701 ,   // lw   t0, F_ENV(a5)
+63880210 ,   // beqz t0, param_outside
+23A85804 ,   // sw   t0, S_V1(a7)           ( the call )
+83A50200 ,   // lw   a1, R_MACRO(t0)
+93021600 ,   // addi t0, a2, 1
+33835640 ,   // sub  t1, a3, t0
+1308C8FF ,   // CALL find_param
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F101005 ,   //   +
+930F9000 ,   //   +
+2320F801 ,   //   +
+6F001068 ,   //   +
+634C050E ,   // bltz a0, param_unknown
+23AAA804 ,   // sw   a0, S_V2(a7)           ( which parameter )
+23ACC804 ,   // sw   a2, S_V3(a7)
+23AED804 ,   // sw   a3, S_V4(a7)
+1308C8FF ,   // CALL lex                    ( is `...` next? )
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F105002 ,   //   +
+930FA000 ,   //   +
+2320F801 ,   //   +
+6F005074 ,   //   +
+93025000 ,   // li   t0, K_PUNCT
+631E5500 ,   // bne  a0, t0, param_plain
+B382C640 ,   // sub  t0, a3, a2
+13033000 ,   // li   t1, 3
+63986200 ,   // bne  t0, t1, param_plain
+83420600 ,   // lbu  t0, 0(a2)
+1303E002 ,   // li   t1, '.'
+6384620C ,   // beq  t0, t1, repeat
+// param_plain:
+03A68805 ,   // lw   a2, S_V3(a7)           ( no: that token is not read yet )
+83A6C805 ,   // lw   a3, S_V4(a7)
+03AE0805 ,   // lw   t3, S_V1(a7)
+03A54805 ,   // lw   a0, S_V2(a7)
+832E0E00 ,   // lw   t4, R_MACRO(t3)
+83A20E01 ,   // lw   t0, M_VAR(t4)
+03A3CE00 ,   // lw   t1, M_NPARAMS(t4)
+1303F3FF ,   // addi t1, t1, -1
+63820202 ,   // beqz t0, param_one
+63106502 ,   // bne  a0, t1, param_one
+// the parameter with ...: the arguments that are left, one after another
+83234E00 ,   // lw   t2, R_NARGS(t3)
+E37C73B8 ,   // bgeu t1, t2, main           ( none )
+93021300 ,   // addi t0, t1, 1
+63887200 ,   // beq  t0, t2, param_one      ( one: it is read as any argument is )
+23ACC804 ,   // sw   a2, S_V3(a7)           ( more: as $x...{ $x } would be, the )
+13860600 ,   // mv   a2, a3                 ( block being this very $x )
+6F000011 ,   // j    repeat_block
+// param_one:
+93124500 ,   // slli t0, a0, 4
+B3025E00 ,   // add  t0, t3, t0
+83A30201 ,   // lw   t2, R_ARGS+A_ENV(t0)   ( its $names are of where it was written )
+03A3C200 ,   // lw   t1, R_ARGS+A_END(t0)
+83A28200 ,   // lw   t0, R_ARGS+A_START(t0)
+E38662B6 ,   // beq  t0, t1, main           ( nothing in it )
+03AF4E00 ,   // lw   t5, M_NAME(t4)         ( (the macro's name, should there be no room) )
+23ACE803 ,   // sw   t5, S_T0(a7)
+83AF8E00 ,   // lw   t6, M_LEN(t4)
+330FFF01 ,   // add  t5, t5, t6
+23AEE803 ,   // sw   t5, S_T1(a7)
+03AE8801 ,   // lw   t3, S_XFREE(a7)
+1308C8FF ,   // CALL push_frame
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F104077 ,   //   +
+930FB000 ,   //   +
+2320F801 ,   //   +
+6F00104E ,   //   +
+6FF05FB3 ,   // j    main
+// param_outside:
+23ACC802 ,   // ERROR_TOKEN m_param_outside
+23AED802 ,   //   +
+93030600 ,   //   +
+97220000 ,   //   +
+938222E9 ,   //   +
+6F10804B ,   //   +
+// param_unknown:
+23ACC802 ,   // ERROR_TOKEN m_param_unknown
+23AED802 ,   //   +
+93030600 ,   //   +
+97220000 ,   //   +
+938252E5 ,   //   +
+6F10004A ,   //   +
+
+// repeat: $x...{ block }, and a3 is past the `...`.
+// repeat:
+1308C8FF ,   // CALL lex                    ( the { )
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F104072 ,   //   +
+930FC000 ,   //   +
+2320F801 ,   //   +
+6F005064 ,   //   +
+23ACD804 ,   // sw   a3, S_V3(a7)           ( the block starts after it )
+93021000 ,   // li   t0, 1
+23AE5804 ,   // sw   t0, S_V4(a7)           ( how many { are open )
+// repeat_scan:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10C06F ,   //   +
+930FD000 ,   //   +
+2320F801 ,   //   +
+6F00D061 ,   //   +
+93025000 ,   // li   t0, K_PUNCT
+E31055FE ,   // bne  a0, t0, repeat_scan
+B382C640 ,   // sub  t0, a3, a2
+13031000 ,   // li   t1, 1
+E39A62FC ,   // bne  t0, t1, repeat_scan
+83420600 ,   // lbu  t0, 0(a2)
+1303B007 ,   // li   t1, '{'
+639A6200 ,   // bne  t0, t1, repeat_close
+83A2C805 ,   // lw   t0, S_V4(a7)
+93821200 ,   // addi t0, t0, 1
+23AE5804 ,   // sw   t0, S_V4(a7)
+6FF09FFB ,   // j    repeat_scan
+// repeat_close:
+1303D007 ,   // li   t1, '}'
+E39862FA ,   // bne  t0, t1, repeat_scan
+83A2C805 ,   // lw   t0, S_V4(a7)
+9382F2FF ,   // addi t0, t0, -1
+23AE5804 ,   // sw   t0, S_V4(a7)
+E39002FA ,   // bnez t0, repeat_scan
+// The block is [S_V3, a2), and reading goes on at a3 after it.  A new call
+// is made for it, as the old one but with one argument for the parameter
+// with ...: the first of those left, to begin with.
+// repeat_block:
+83A20805 ,   // lw   t0, S_V1(a7)           ( the call )
+83AE0200 ,   // lw   t4, R_MACRO(t0)
+03A3CE00 ,   // lw   t1, M_NPARAMS(t4)      ( t1 = how many arguments the new one has )
+83A34200 ,   // lw   t2, R_NARGS(t0)
+E3E263A6 ,   // bltu t2, t1, main           ( none is left: the block is not read )
+83A34E00 ,   // lw   t2, M_NAME(t4)
+23AC7802 ,   // sw   t2, S_T0(a7)
+03AE8E00 ,   // lw   t3, M_LEN(t4)
+B383C301 ,   // add  t2, t2, t3
+23AE7802 ,   // sw   t2, S_T1(a7)
+03AE8801 ,   // lw   t3, S_XFREE(a7)        ( t3 = the new call )
+13134300 ,   // slli t1, t1, 4              ( its arguments: so many bytes )
+93038302 ,   // addi t2, t1, R_ARGS + F_SIZE
+B3037E00 ,   // add  t2, t3, t2
+03AFC801 ,   // lw   t5, S_XEND(a7)
+E3607F42 ,   // bltu t5, t2, too_deep
+2320DE01 ,   // sw   t4, R_MACRO(t3)
+135F4300 ,   // srli t5, t1, 4
+2322EE01 ,   // sw   t5, R_NARGS(t3)
+93030000 ,   // li   t2, 0
+// repeat_copy:
+338F7200 ,   // add  t5, t0, t2
+832F8F00 ,   // lw   t6, R_ARGS(t5)
+330F7E00 ,   // add  t5, t3, t2
+2324FF01 ,   // sw   t6, R_ARGS(t5)
+93834300 ,   // addi t2, t2, 4
+E39663FE ,   // bne  t2, t1, repeat_copy
+B3036E00 ,   // add  t2, t3, t1
+93838300 ,   // addi t2, t2, R_ARGS
+23AC7800 ,   // sw   t2, S_XFREE(a7)
+23AA5804 ,   // sw   t0, S_V2(a7)
+83A28805 ,   // lw   t0, S_V3(a7)
+13030600 ,   // mv   t1, a2
+93030E00 ,   // mv   t2, t3
+1308C8FF ,   // CALL push_frame
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F104061 ,   //   +
+930FE000 ,   //   +
+2320F801 ,   //   +
+6F001038 ,   //   +
+83A28805 ,   // lw   t0, S_V3(a7)
+23AA5700 ,   // sw   t0, F_REP(a5)
+83A24805 ,   // lw   t0, S_V2(a7)
+23AC5700 ,   // sw   t0, F_REPENV(a5)
+93021000 ,   // li   t0, 1
+23AE5700 ,   // sw   t0, F_REPI(a5)
+6FF0DF9B ,   // j    main
+
+// call: a1 = a macro, and [a2, a3) is its name: read its arguments, and
+// then its body.
+// call:
+23A8B802 ,   // sw   a1, S_M(a7)
+23AAC802 ,   // sw   a2, S_CALLPOS(a7)
+23ACC802 ,   // sw   a2, S_T0(a7)           ( (its name, for any message) )
+23AED802 ,   // sw   a3, S_T1(a7)
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10C05C ,   //   +
+930FF000 ,   //   +
+2320F801 ,   //   +
+6F00D04E ,   //   +
+93025000 ,   // NOT_PUNCT 0x28, call_no_paren
+63165526 ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+63906226 ,   //   +
+83420600 ,   //   +
+13038002 ,   //   +
+639A6224 ,   //   +
+03AE8801 ,   // lw   t3, S_XFREE(a7)        ( the call goes here )
+93028E03 ,   // addi t0, t3, R_ARGS + A_SIZE + F_SIZE
+03A3C801 ,   // lw   t1, S_XEND(a7)
+E3645334 ,   // bltu t1, t0, too_deep
+23A8C805 ,   // sw   t3, S_V1(a7)
+83A20803 ,   // lw   t0, S_M(a7)
+23205E00 ,   // sw   t0, R_MACRO(t3)
+23220E00 ,   // sw   zero, R_NARGS(t3)
+23AC0806 ,   // sw   zero, S_V7(a7)         ( how many tokens this argument has )
+23AA2804 ,   // sw   sp, S_V2(a7)           ( sp when no bracket inside is open )
+23ACC804 ,   // sw   a2, S_V3(a7)           ( the ( )
+23AE0804 ,   // sw   zero, S_V4(a7)         ( where this argument starts: nowhere yet )
+23A00806 ,   // sw   zero, S_V5(a7)         ( 1 once there has been a comma )
+// call_token:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10C055 ,   //   +
+930F0001 ,   //   +
+2320F801 ,   //   +
+6F00D047 ,   //   +
+630A0520 ,   // beqz a0, call_unclosed
+93025000 ,   // li   t0, K_PUNCT
+6316550C ,   // bne  a0, t0, call_content
+B382C640 ,   // sub  t0, a3, a2
+13031000 ,   // li   t1, 1
+6390620C ,   // bne  t0, t1, call_content
+83420600 ,   // lbu  t0, 0(a2)
+13038002 ,   // li   t1, '('
+63866206 ,   // beq  t0, t1, call_open
+1303B005 ,   // li   t1, '['
+63826206 ,   // beq  t0, t1, call_open
+1303B007 ,   // li   t1, '{'
+638E6204 ,   // beq  t0, t1, call_open
+13039002 ,   // li   t1, ')'
+63846206 ,   // beq  t0, t1, call_close
+1303D005 ,   // li   t1, ']'
+63806206 ,   // beq  t0, t1, call_close
+1303D007 ,   // li   t1, '}'
+638C6204 ,   // beq  t0, t1, call_close
+1303C002 ,   // li   t1, ','
+63926208 ,   // bne  t0, t1, call_content
+03A34805 ,   // lw   t1, S_V2(a7)
+631E6106 ,   // bne  sp, t1, call_content   ( a comma inside brackets )
+1308C8FF ,   // CALL add_arg
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10404E ,   //   +
+930F1001 ,   //   +
+2320F801 ,   //   +
+6F00801B ,   //   +
+93021000 ,   // li   t0, 1
+23A05806 ,   // sw   t0, S_V5(a7)
+23AE0804 ,   // sw   zero, S_V4(a7)
+23AC0806 ,   // sw   zero, S_V7(a7)
+6FF0DFF5 ,   // j    call_token
+// call_open:
+1301C1FF ,   // addi sp, sp, -4
+63749101 ,   // bltu sp, s9, fatal_brackets
+6F10004A ,   //   +
+2320C100 ,   // sw   a2, 0(sp)
+6F008003 ,   // j    call_content
+// call_close:
+03A34805 ,   // lw   t1, S_V2(a7)
+63006106 ,   // beq  sp, t1, call_end       ( nothing inside is open )
+83230100 ,   // lw   t2, 0(sp)              ( it must close the last one opened )
+03CE0300 ,   // lbu  t3, 0(t2)
+130E1E00 ,   // addi t3, t3, 1              ( ( and ) )
+930E9002 ,   // li   t4, ')'
+6304DE01 ,   // beq  t3, t4, call_close_which
+130E1E00 ,   // addi t3, t3, 1              ( [ and ], { and } )
+// call_close_which:
+6388C201 ,   // beq  t0, t3, call_closed
+93820300 ,   // mv   t0, t2
+93050600 ,   // mv   a1, a2
+6F004026 ,   // j    unclosed
+// call_closed:
+13014100 ,   // addi sp, sp, 4
+// call_content:
+83A2C805 ,   // lw   t0, S_V4(a7)
+639C0200 ,   // bnez t0, call_content_end
+23AEC804 ,   // sw   a2, S_V4(a7)           ( the argument's first token: )
+23AE0806 ,   // sw   zero, S_V8(a7)
+93026000 ,   // li   t0, K_PARAM
+63145500 ,   // bne  a0, t0, call_content_end
+23AEC806 ,   // sw   a2, S_V8(a7)           ( a $x (see add_arg) )
+// call_content_end:
+23A2D806 ,   // sw   a3, S_V6(a7)
+83A28807 ,   // lw   t0, S_V7(a7)
+93821200 ,   // addi t0, t0, 1
+23AC5806 ,   // sw   t0, S_V7(a7)
+6FF05FEE ,   // j    call_token
+// call_end:
+13039002 ,   // li   t1, ')'
+63886200 ,   // beq  t0, t1, call_end_paren
+83A28805 ,   // lw   t0, S_V3(a7)           ( a ] or } where the ) should be )
+93050600 ,   // mv   a1, a2
+6F00C021 ,   // j    unclosed
+// call_end_paren:
+83A2C805 ,   // lw   t0, S_V4(a7)           ( the last argument -- unless there was )
+03A30806 ,   // lw   t1, S_V5(a7)           ( nothing at all between the ( and ) )
+B3E26200 ,   // or   t0, t0, t1
+63800202 ,   // beqz t0, call_count
+1308C8FF ,   // CALL add_arg
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F108041 ,   //   +
+930F2001 ,   //   +
+2320F801 ,   //   +
+6F00C00E ,   //   +
+// call_count:
+03AE0805 ,   // lw   t3, S_V1(a7)
+83AE0803 ,   // lw   t4, S_M(a7)
+83224E00 ,   // lw   t0, R_NARGS(t3)
+03A3CE00 ,   // lw   t1, M_NPARAMS(t4)
+83A30E01 ,   // lw   t2, M_VAR(t4)
+63920304 ,   // bnez t2, call_count_var
+63826206 ,   // beq  t0, t1, call_body
+63900202 ,   // bnez t0, call_count_bad
+93051000 ,   // li   a1, 1
+631CB300 ,   // bne  t1, a1, call_count_bad
+2324CE00 ,   // sw   a2, R_ARGS+A_START(t3) ( f() for one parameter: one argument, )
+2326CE00 ,   // sw   a2, R_ARGS+A_END(t3)   ( with nothing in it )
+23280E00 ,   // sw   zero, R_ARGS+A_ENV(t3)
+2322BE00 ,   // sw   a1, R_NARGS(t3)
+6F004004 ,   // j    call_body
+// call_count_bad:
+23A06804 ,   // sw   t1, S_N1(a7)
+23A25804 ,   // sw   t0, S_N2(a7)
+83A34803 ,   // lw   t2, S_CALLPOS(a7)
+93830300 ,   // ERROR m_count, t2
+97220000 ,   //   +
+938262A5 ,   //   +
+6F100012 ,   //   +
+// call_count_var:
+1303F3FF ,   // addi t1, t1, -1             ( all but the one with ... must be there )
+63F06202 ,   // bgeu t0, t1, call_body
+23A06804 ,   // sw   t1, S_N1(a7)
+23A25804 ,   // sw   t0, S_N2(a7)
+83A34803 ,   // lw   t2, S_CALLPOS(a7)
+93830300 ,   // ERROR m_count_var, t2
+97220000 ,   //   +
+9382D2A6 ,   //   +
+6F10C00F ,   //   +
+// call_body:
+83224E00 ,   // lw   t0, R_NARGS(t3)
+93924200 ,   // slli t0, t0, 4
+93828200 ,   // addi t0, t0, R_ARGS
+B3025E00 ,   // add  t0, t3, t0
+23AC5800 ,   // sw   t0, S_XFREE(a7)        ( the call is on the stack )
+83A24E01 ,   // lw   t0, M_BODY(t4)
+03A38E01 ,   // lw   t1, M_BODYEND(t4)
+93030E00 ,   // mv   t2, t3
+1308C8FF ,   // CALL push_frame
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F100036 ,   //   +
+930F3001 ,   //   +
+2320F801 ,   //   +
+6F00D00C ,   //   +
+6FF00FF2 ,   // j    main
+// call_no_paren:
+83A34803 ,   // lw   t2, S_CALLPOS(a7)
+93830300 ,   // ERROR m_call_paren, t2
+97220000 ,   //   +
+9382129C ,   //   +
+6F10800A ,   //   +
+// call_unclosed:
+83A28805 ,   // lw   t0, S_V3(a7)           ( the (, or what is open inside )
+03A34805 ,   // lw   t1, S_V2(a7)
+63046100 ,   // beq  sp, t1, call_unclosed_at
+83220100 ,   // lw   t0, 0(sp)
+// call_unclosed_at:
+93850600 ,   // mv   a1, a3
+6F008010 ,   // j    unclosed
+
+// add_arg: one more argument of the call S_V1: from S_V4 to S_V6, or with
+// nothing in it, at the , or ) which is at a2.  But an argument that is
+// just $x, x being the parameter with ... of the macro whose body this is,
+// is not one argument: it is all the arguments that $x has, each one an
+// argument of this call.  (That is how they are passed on.)
+// add_arg:
+03AE0805 ,   // lw   t3, S_V1(a7)
+83A28807 ,   // lw   t0, S_V7(a7)
+13031000 ,   // li   t1, 1
+6398620A ,   // bne  t0, t1, add_arg_one    ( not one token )
+83A2C807 ,   // lw   t0, S_V8(a7)
+6384020A ,   // beqz t0, add_arg_one        ( not a $x )
+83AE0701 ,   // lw   t4, F_ENV(a5)
+63800E0A ,   // beqz t4, add_arg_one        ( not in a macro's body )
+83A50E00 ,   // lw   a1, R_MACRO(t4)
+03A30501 ,   // lw   t1, M_VAR(a1)
+630A0308 ,   // beqz t1, add_arg_one        ( which has no parameter with ... )
+93821200 ,   // addi t0, t0, 1
+03A34806 ,   // lw   t1, S_V6(a7)
+33035340 ,   // sub  t1, t1, t0
+1308C8FF ,   // CALL find_param
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10C02D ,   //   +
+930F4001 ,   //   +
+2320F801 ,   //   +
+6F00D010 ,   //   +
+03AE0805 ,   // lw   t3, S_V1(a7)
+83AE0701 ,   // lw   t4, F_ENV(a5)
+83A50E00 ,   // lw   a1, R_MACRO(t4)
+03A3C500 ,   // lw   t1, M_NPARAMS(a1)
+1303F3FF ,   // addi t1, t1, -1             ( t1 = which of its arguments is next )
+631A6504 ,   // bne  a0, t1, add_arg_one    ( another parameter )
+83A34E00 ,   // lw   t2, R_NARGS(t4)
+// add_arg_each:
+63787308 ,   // bgeu t1, t2, add_arg_end
+83224E00 ,   // lw   t0, R_NARGS(t3)
+139F4200 ,   // slli t5, t0, 4
+330FEE01 ,   // add  t5, t3, t5
+930F8F03 ,   // addi t6, t5, R_ARGS + A_SIZE + F_SIZE
+83A5C801 ,   // lw   a1, S_XEND(a7)
+E3E8F505 ,   // bltu a1, t6, too_deep
+931F4300 ,   // slli t6, t1, 4
+B38FFE01 ,   // add  t6, t4, t6
+83A58F00 ,   // lw   a1, R_ARGS+A_START(t6)
+2324BF00 ,   // sw   a1, R_ARGS+A_START(t5)
+83A5CF00 ,   // lw   a1, R_ARGS+A_END(t6)
+2326BF00 ,   // sw   a1, R_ARGS+A_END(t5)
+83A50F01 ,   // lw   a1, R_ARGS+A_ENV(t6)
+2328BF00 ,   // sw   a1, R_ARGS+A_ENV(t5)
+93821200 ,   // addi t0, t0, 1
+23225E00 ,   // sw   t0, R_NARGS(t3)
+13031300 ,   // addi t1, t1, 1
+6FF09FFB ,   // j    add_arg_each
+// add_arg_one:
+83224E00 ,   // lw   t0, R_NARGS(t3)
+13934200 ,   // slli t1, t0, 4
+33036E00 ,   // add  t1, t3, t1
+93038303 ,   // addi t2, t1, R_ARGS + A_SIZE + F_SIZE
+83AEC801 ,   // lw   t4, S_XEND(a7)
+E3E47E00 ,   // bltu t4, t2, too_deep
+83A3C805 ,   // lw   t2, S_V4(a7)
+83AE4806 ,   // lw   t4, S_V6(a7)
+63960300 ,   // bnez t2, add_arg_set
+93030600 ,   // mv   t2, a2
+930E0600 ,   // mv   t4, a2
+// add_arg_set:
+23247300 ,   // sw   t2, R_ARGS+A_START(t1)
+2326D301 ,   // sw   t4, R_ARGS+A_END(t1)
+83A30701 ,   // lw   t2, F_ENV(a5)          ( its $names are of the call whose )
+23287300 ,   // sw   t2, R_ARGS+A_ENV(t1)   ( macro's body it is written in )
+93821200 ,   // addi t0, t0, 1
+23225E00 ,   // sw   t0, R_NARGS(t3)
+// add_arg_end:
+6F100029 ,   // RET
+
+// unclosed: the bracket at t0 was not closed when a1 was come to.
+// unclosed:
+23A45804 ,   // sw   t0, S_POS2(a7)
+23AC5802 ,   // sw   t0, S_T0(a7)
+13831200 ,   // addi t1, t0, 1
+23AE6802 ,   // sw   t1, S_T1(a7)
+03C30200 ,   // lbu  t1, 0(t0)
+13031300 ,   // addi t1, t1, 1              ( ( and ) )
+93039002 ,   // li   t2, ')'
+63047300 ,   // beq  t1, t2, unclosed_error
+13031300 ,   // addi t1, t1, 1              ( [ and ], { and } )
+// unclosed_error:
+93830500 ,   // ERROR m_close, a1
+97120000 ,   //   +
+93824275 ,   //   +
+6F009075 ,   //   +
+
+// define: `macro name(parameters) { body }`, and a2 is at the `macro`.
+// define:
+23AAC802 ,   // sw   a2, S_CALLPOS(a7)
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10801D ,   //   +
+930F5001 ,   //   +
+2320F801 ,   //   +
+6F00900F ,   //   +
+93021000 ,   // li   t0, K_IDENT
+63125540 ,   // bne  a0, t0, define_no_name
+1308C8FF ,   // CALL find_macro
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10401B ,   //   +
+930F6001 ,   //   +
+2320F801 ,   //   +
+6F00007A ,   //   +
+639A053E ,   // bnez a1, define_twice
+03AEC800 ,   // lw   t3, S_ARENA(a7)
+9302CE01 ,   // addi t0, t3, M_PARAMS
+03A30801 ,   // lw   t1, S_ARENA_END(a7)
+63745300 ,   // bltu t1, t0, fatal_macros
+6F100016 ,   //   +
+23A8C803 ,   // sw   t3, S_M(a7)
+2322CE00 ,   // sw   a2, M_NAME(t3)
+B382C640 ,   // sub  t0, a3, a2
+23245E00 ,   // sw   t0, M_LEN(t3)
+23260E00 ,   // sw   zero, M_NPARAMS(t3)
+23280E00 ,   // sw   zero, M_VAR(t3)
+23A00806 ,   // sw   zero, S_V5(a7)         ( 1 after a comma )
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F104016 ,   //   +
+930F7001 ,   //   +
+2320F801 ,   //   +
+6F005008 ,   //   +
+93025000 ,   // NOT_PUNCT 0x28, define_no_paren
+631C553A ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+6396623A ,   //   +
+83420600 ,   //   +
+13038002 ,   //   +
+6390623A ,   //   +
+// define_param:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F108012 ,   //   +
+930F8001 ,   //   +
+2320F801 ,   //   +
+6F009004 ,   //   +
+93021000 ,   // li   t0, K_IDENT
+63085502 ,   // beq  a0, t0, define_param_name
+83A20806 ,   // lw   t0, S_V5(a7)
+63920238 ,   // bnez t0, define_no_param    ( a name must follow a comma )
+93025000 ,   // NOT_PUNCT 0x29, define_no_param
+631E5536 ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+63986236 ,   //   +
+83420600 ,   //   +
+13039002 ,   //   +
+63926236 ,   //   +
+6F004010 ,   // j    define_body
+// define_param_name:
+83A50803 ,   // lw   a1, S_M(a7)
+83A20501 ,   // lw   t0, M_VAR(a1)
+63920236 ,   // bnez t0, define_var_last    ( the one with ... was to be the last )
+93020600 ,   // mv   t0, a2
+3383C640 ,   // sub  t1, a3, a2
+1308C8FF ,   // CALL find_param
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F10400C ,   //   +
+930F9001 ,   //   +
+2320F801 ,   //   +
+6F00406F ,   //   +
+63560534 ,   // bgez a0, define_param_twice
+83A50803 ,   // lw   a1, S_M(a7)
+83A2C500 ,   // lw   t0, M_NPARAMS(a1)
+13933200 ,   // slli t1, t0, 3
+33836500 ,   // add  t1, a1, t1
+93034302 ,   // addi t2, t1, M_PARAMS + 8
+03AE0801 ,   // lw   t3, S_ARENA_END(a7)
+63747E00 ,   // bltu t3, t2, fatal_macros
+6F104006 ,   //   +
+232EC300 ,   // sw   a2, M_PARAMS(t1)
+B383C640 ,   // sub  t2, a3, a2
+23207302 ,   // sw   t2, M_PARAMS+4(t1)
+93821200 ,   // addi t0, t0, 1
+23A65500 ,   // sw   t0, M_NPARAMS(a1)
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F100007 ,   //   +
+930FA001 ,   //   +
+2320F801 ,   //   +
+6F000079 ,   //   +
+93025000 ,   // li   t0, K_PUNCT
+63125504 ,   // bne  a0, t0, define_param_after
+B382C640 ,   // sub  t0, a3, a2
+13033000 ,   // li   t1, 3
+639C6202 ,   // bne  t0, t1, define_param_after
+83420600 ,   // lbu  t0, 0(a2)
+1303E002 ,   // li   t1, '.'
+63966202 ,   // bne  t0, t1, define_param_after
+83A50803 ,   // lw   a1, S_M(a7)            ( ... )
+93021000 ,   // li   t0, 1
+23A85500 ,   // sw   t0, M_VAR(a1)
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+6374F801 ,   //   +
+6F108002 ,   //   +
+930FB001 ,   //   +
+2320F801 ,   //   +
+6F008074 ,   //   +
+// define_param_after:
+93025000 ,   // li   t0, K_PUNCT
+6312552C ,   // bne  a0, t0, define_no_comma
+B382C640 ,   // sub  t0, a3, a2
+13031000 ,   // li   t1, 1
+639C622A ,   // bne  t0, t1, define_no_comma
+83420600 ,   // lbu  t0, 0(a2)
+13039002 ,   // li   t1, ')'
+638C6200 ,   // beq  t0, t1, define_body
+1303C002 ,   // li   t1, ','
+6392622A ,   // bne  t0, t1, define_no_comma
+93021000 ,   // li   t0, 1
+23A05806 ,   // sw   t0, S_V5(a7)
+6FF05FEB ,   // j    define_param
+// The body: to the } that closes its {, the brackets inside it pairing up.
+// Its parameters are checked now, where they are written.
+// define_body:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E36EF87D ,   //   +
+930FC001 ,   //   +
+2320F801 ,   //   +
+6F00C06F ,   //   +
+93025000 ,   // NOT_PUNCT 0x7B, define_no_body
+63145528 ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+639E6226 ,   //   +
+83420600 ,   //   +
+1303B007 ,   //   +
+63986226 ,   //   +
+83A50803 ,   // lw   a1, S_M(a7)
+23AAD500 ,   // sw   a3, M_BODY(a1)
+23AA2804 ,   // sw   sp, S_V2(a7)           ( sp when the body's { is closed )
+6F00000D ,   // j    define_open
+// define_token:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E36AF879 ,   //   +
+930FD001 ,   //   +
+2320F801 ,   //   +
+6F00406B ,   //   +
+// define_have:
+6302050C ,   // beqz a0, define_unclosed
+93026000 ,   // li   t0, K_PARAM
+6304550C ,   // beq  a0, t0, define_dollar
+93025000 ,   // li   t0, K_PUNCT
+E31C55FC ,   // bne  a0, t0, define_token
+B382C640 ,   // sub  t0, a3, a2
+13031000 ,   // li   t1, 1
+E39662FC ,   // bne  t0, t1, define_token
+83420600 ,   // lbu  t0, 0(a2)
+13038002 ,   // li   t1, '('
+63866208 ,   // beq  t0, t1, define_open
+1303B005 ,   // li   t1, '['
+63826208 ,   // beq  t0, t1, define_open
+1303B007 ,   // li   t1, '{'
+638E6206 ,   // beq  t0, t1, define_open
+13039002 ,   // li   t1, ')'
+638A6200 ,   // beq  t0, t1, define_close
+1303D005 ,   // li   t1, ']'
+63866200 ,   // beq  t0, t1, define_close
+1303D007 ,   // li   t1, '}'
+E39C62F8 ,   // bne  t0, t1, define_token
+// define_close:
+83230100 ,   // lw   t2, 0(sp)              ( it must close the last one opened )
+03CE0300 ,   // lbu  t3, 0(t2)
+130E1E00 ,   // addi t3, t3, 1              ( ( and ) )
+930E9002 ,   // li   t4, ')'
+6304DE01 ,   // beq  t3, t4, define_close_which
+130E1E00 ,   // addi t3, t3, 1              ( [ and ], { and } )
+// define_close_which:
+6388C201 ,   // beq  t0, t3, define_closed
+93820300 ,   // mv   t0, t2
+93050600 ,   // mv   a1, a2
+6FF01FCF ,   // j    unclosed
+// define_closed:
+13014100 ,   // addi sp, sp, 4
+83A24805 ,   // lw   t0, S_V2(a7)
+E31251F6 ,   // bne  sp, t0, define_token
+// that was the body's }: the macro is defined
+83A50803 ,   // lw   a1, S_M(a7)
+23ACC500 ,   // sw   a2, M_BODYEND(a1)
+83A28800 ,   // lw   t0, S_MACROS(a7)
+23A05500 ,   // sw   t0, M_NEXT(a1)
+23A4B800 ,   // sw   a1, S_MACROS(a7)
+83A2C500 ,   // lw   t0, M_NPARAMS(a1)
+93923200 ,   // slli t0, t0, 3
+9382C201 ,   // addi t0, t0, M_PARAMS
+B3825500 ,   // add  t0, a1, t0
+23A65800 ,   // sw   t0, S_ARENA(a7)
+6FF04FAA ,   // j    main
+// define_open:
+1301C1FF ,   // addi sp, sp, -4
+E36A916B ,   // bltu sp, s9, fatal_brackets
+2320C100 ,   // sw   a2, 0(sp)
+6FF09FF2 ,   // j    define_token
+// define_unclosed:
+83220100 ,   // lw   t0, 0(sp)
+93850600 ,   // mv   a1, a3
+6FF0DFC9 ,   // j    unclosed
+// $x in the body: x is to be a parameter; and if `...` is after it, the one
+// with ..., with a { after that.
+// define_dollar:
+83A50803 ,   // lw   a1, S_M(a7)
+93021600 ,   // addi t0, a2, 1
+33835640 ,   // sub  t1, a3, t0
+1308C8FF ,   // CALL find_param
+938F08C0 ,   //   +
+E360F86B ,   //   +
+930FE001 ,   //   +
+2320F801 ,   //   +
+6F00004D ,   //   +
+634405F4 ,   // bltz a0, param_unknown
+23ACA804 ,   // sw   a0, S_V3(a7)
+23AEC804 ,   // sw   a2, S_V4(a7)
+23A8D804 ,   // sw   a3, S_V1(a7)
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E36CF867 ,   //   +
+930FF001 ,   //   +
+2320F801 ,   //   +
+6F008059 ,   //   +
+93025000 ,   // li   t0, K_PUNCT
+E31055EE ,   // bne  a0, t0, define_have
+B382C640 ,   // sub  t0, a3, a2
+13033000 ,   // li   t1, 3
+E39A62EC ,   // bne  t0, t1, define_have
+83420600 ,   // lbu  t0, 0(a2)
+1303E002 ,   // li   t1, '.'
+E39462EC ,   // bne  t0, t1, define_have
+83A2C805 ,   // lw   t0, S_V4(a7)           ( (the $x, for any message) )
+23AC5802 ,   // sw   t0, S_T0(a7)
+03A30805 ,   // lw   t1, S_V1(a7)
+23AE6802 ,   // sw   t1, S_T1(a7)
+83A50803 ,   // lw   a1, S_M(a7)
+03A30501 ,   // lw   t1, M_VAR(a1)
+63080304 ,   // beqz t1, define_not_var
+03A3C500 ,   // lw   t1, M_NPARAMS(a1)
+1303F3FF ,   // addi t1, t1, -1
+83A38805 ,   // lw   t2, S_V3(a7)
+63107304 ,   // bne  t1, t2, define_not_var
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E36AF861 ,   //   +
+930F0002 ,   //   +
+2320F801 ,   //   +
+6F004053 ,   //   +
+93025000 ,   // NOT_PUNCT 0x7B, define_no_block
+63185502 ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+63926202 ,   //   +
+83420600 ,   //   +
+1303B007 ,   //   +
+639C6200 ,   //   +
+6FF05FF1 ,   // j    define_open
+// define_not_var:
+93830200 ,   // ERROR m_not_var, t0
+97120000 ,   //   +
+9382A255 ,   //   +
+6F001034 ,   //   +
+// define_no_block:
+93030600 ,   // ERROR m_no_block, a2
+97120000 ,   //   +
+93820253 ,   //   +
+6F001033 ,   //   +
+// define_no_name:
+93030600 ,   // ERROR m_def_name, a2
+97120000 ,   //   +
+9382F233 ,   //   +
+6F001032 ,   //   +
+// define_twice:
+23ACC802 ,   // ERROR_TOKEN m_def_twice
+23AED802 ,   //   +
+93030600 ,   //   +
+97120000 ,   //   +
+93825234 ,   //   +
+6F009030 ,   //   +
+// define_no_paren:
+93030600 ,   // ERROR m_def_paren, a2
+97120000 ,   //   +
+93822235 ,   //   +
+6F00902F ,   //   +
+// define_no_param:
+93030600 ,   // ERROR m_def_param, a2
+97120000 ,   //   +
+93826236 ,   //   +
+6F00902E ,   //   +
+// define_var_last:
+93030600 ,   // ERROR m_def_var_last, a2
+97120000 ,   //   +
+93826238 ,   //   +
+6F00902D ,   //   +
+// define_param_twice:
+23ACC802 ,   // ERROR_TOKEN m_def_param_twice
+23AED802 ,   //   +
+93030600 ,   //   +
+97120000 ,   //   +
+93825239 ,   //   +
+6F00102C ,   //   +
+// define_no_comma:
+93030600 ,   // ERROR m_def_comma, a2
+97120000 ,   //   +
+9382A234 ,   //   +
+6F00102B ,   //   +
+// define_no_body:
+93030600 ,   // ERROR m_def_body, a2
+97120000 ,   //   +
+93822239 ,   //   +
+6F00102A ,   //   +
+
+// use: `use file::name;` or `use file::*;`.  The file is in the input
+// already (tools/famc saw to that); the name is to be a macro, or a word of
+// fam.
+// use:
+23AC0804 ,   // sw   zero, S_V3(a7)         ( how many names so far )
+// use_name:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E362F853 ,   //   +
+930F1002 ,   //   +
+2320F801 ,   //   +
+6F004044 ,   //   +
+93021000 ,   // li   t0, K_IDENT
+6312550C ,   // bne  a0, t0, use_star
+23AEC804 ,   // sw   a2, S_V4(a7)           ( the last name )
+23A8D804 ,   // sw   a3, S_V1(a7)
+83A28805 ,   // lw   t0, S_V3(a7)
+93821200 ,   // addi t0, t0, 1
+23AC5804 ,   // sw   t0, S_V3(a7)
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E368F84F ,   //   +
+930F2002 ,   //   +
+2320F801 ,   //   +
+6F000041 ,   //   +
+93025000 ,   // li   t0, K_PUNCT
+63125510 ,   // bne  a0, t0, use_no_end
+83420600 ,   // lbu  t0, 0(a2)
+3383C640 ,   // sub  t1, a3, a2
+93032000 ,   // li   t2, 2
+630A7306 ,   // beq  t1, t2, use_colons
+93031000 ,   // li   t2, 1
+6316730E ,   // bne  t1, t2, use_no_end
+9303B003 ,   // li   t2, ';'
+6392720E ,   // bne  t0, t2, use_no_end
+83A28805 ,   // lw   t0, S_V3(a7)
+13032000 ,   // li   t1, 2
+63E4620E ,   // bltu t0, t1, use_no_item
+23A0D806 ,   // sw   a3, S_V5(a7)           ( (where reading goes on) )
+03A6C805 ,   // lw   a2, S_V4(a7)
+83A60805 ,   // lw   a3, S_V1(a7)
+1308C8FF ,   // CALL find_macro
+938F08C0 ,   //   +
+E36CF849 ,   //   +
+930F3002 ,   //   +
+2320F801 ,   //   +
+6F004028 ,   //   +
+63940502 ,   // bnez a1, use_end
+93020600 ,   // mv   t0, a2
+3383C640 ,   // sub  t1, a3, a2
+1308C8FF ,   // CALL fam_defined
+938F08C0 ,   //   +
+E36AF847 ,   //   +
+930F4002 ,   //   +
+2320F801 ,   //   +
+6F00802F ,   //   +
+630C059A ,   // beqz a0, undefined
+// use_end:
+83A60806 ,   // lw   a3, S_V5(a7)
+6FF0CF82 ,   // j    main
+// use_colons:
+9303A003 ,   // li   t2, ':'
+639E7206 ,   // bne  t0, t2, use_no_end
+6FF05FF2 ,   // j    use_name
+// use_star:
+83A28805 ,   // lw   t0, S_V3(a7)
+63800206 ,   // beqz t0, use_no_path
+93025000 ,   // NOT_PUNCT 0x2A, use_no_path
+631C5504 ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+63966204 ,   //   +
+83420600 ,   //   +
+1303A002 ,   //   +
+63906204 ,   //   +
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E36EF841 ,   //   +
+930F5002 ,   //   +
+2320F801 ,   //   +
+6F00C033 ,   //   +
+93025000 ,   // NOT_PUNCT 0x3B, use_no_end
+63185502 ,   //   +
+B382C640 ,   //   +
+13031000 ,   //   +
+63926202 ,   //   +
+83420600 ,   //   +
+1303B003 ,   //   +
+639C6200 ,   //   +
+6FE0DFFB ,   // j    main
+// use_no_path:
+93030600 ,   // ERROR m_use_path, a2
+97120000 ,   //   +
+9382F23A ,   //   +
+6F009014 ,   //   +
+// use_no_end:
+93030600 ,   // ERROR m_use_end, a2
+97120000 ,   //   +
+9382223D ,   //   +
+6F009013 ,   //   +
+// use_no_item:
+83A3C805 ,   // lw   t2, S_V4(a7)
+93830300 ,   // ERROR m_use_item, t2
+97120000 ,   //   +
+9382623E ,   //   +
+6F005012 ,   //   +
+
+// file_end: the file has been read.
+// file_end:
+83A28802 ,   // lw   t0, S_BRACE(a7)
+63085100 ,   // beq  sp, t0, file_end_out
+83220100 ,   // lw   t0, 0(sp)              ( a { of the file is still open )
+93050700 ,   // mv   a1, a4
+6FF09F98 ,   // j    unclosed
+// file_end_out:
+B7027101 ,   // CHECK_OUT
+938202FC ,   //   +
+B3825B00 ,   //   +
+E3E83236 ,   //   +
+9302A000 ,   // li   t0, '\n'
+23805100 ,   // OUT  t0
+93811100 ,   //   +
+83A24802 ,   // lw   t0, S_MODE(a7)
+13035006 ,   // li   t1, 'e'
+63946202 ,   // bne  t0, t1, file_end_core
+83A50802 ,   // lw   a1, S_OUT(a7)          ( expand: write it, and that is all )
+13830100 ,   // mv   t1, gp
+1308C8FF ,   // CALL put_span
+938F08C0 ,   //   +
+E364F837 ,   //   +
+930F6002 ,   //   +
+2320F801 ,   //   +
+6F00C078 ,   //   +
+6F00503B ,   // j    exit_ok
+// The fam core is to read what the file became, and then to go on where the
+// file ends: as it does for a macro of its own, with a frame on its stack
+// (tp) of where to go on and how far.
+// file_end_core:
+130282FF ,   // addi tp, tp, -8
+B7120000 ,   // li   t0, 0x1000
+B3025D00 ,   // add  t0, s10, t0            ( that stack's floor )
+E36E5232 ,   // bltu tp, t0, fatal_nesting
+2320E200 ,   // sw   a4, 0(tp)
+23222201 ,   // sw   s2, 4(tp)
+83A40802 ,   // lw   s1, S_OUT(a7)
+13890100 ,   // mv   s2, gp
+6F10804C ,   // j    done
+
+// token: the next token of what is being read: a0, [a2, a3).  When what is
+// read ends, reading goes on where it was come to from; a0 = 0 at the end of
+// the file.  Clobbers t0-t6, a1.
+// token:
+1308C8FF ,   // CALL lex
+938F08C0 ,   //   +
+E364F833 ,   //   +
+930F7002 ,   //   +
+2320F801 ,   //   +
+6F008024 ,   //   +
+63160508 ,   // bnez a0, token_end
+83A24701 ,   // lw   t0, F_REP(a5)
+63820206 ,   // beqz t0, token_back
+// a $x...{ } block: once more, for the next argument, if there is one
+03A38701 ,   // lw   t1, F_REPENV(a5)
+83230300 ,   // lw   t2, R_MACRO(t1)
+83A3C300 ,   // lw   t2, M_NPARAMS(t2)
+9383F3FF ,   // addi t2, t2, -1             ( t2 = which parameter has ... )
+032E4300 ,   // lw   t3, R_NARGS(t1)
+330E7E40 ,   // sub  t3, t3, t2             ( t3 = how many arguments are its )
+83AEC701 ,   // lw   t4, F_REPI(a5)
+63F2CE05 ,   // bgeu t4, t3, token_back
+338ED301 ,   // add  t3, t2, t4
+131E4E00 ,   // slli t3, t3, 4
+330EC301 ,   // add  t3, t1, t3
+03A30701 ,   // lw   t1, F_ENV(a5)          ( the call made for the block )
+93934300 ,   // slli t2, t2, 4
+33037300 ,   // add  t1, t1, t2
+032F8E00 ,   // lw   t5, R_ARGS+A_START(t3)
+2324E301 ,   // sw   t5, R_ARGS+A_START(t1)
+032FCE00 ,   // lw   t5, R_ARGS+A_END(t3)
+2326E301 ,   // sw   t5, R_ARGS+A_END(t1)
+032F0E01 ,   // lw   t5, R_ARGS+A_ENV(t3)
+2328E301 ,   // sw   t5, R_ARGS+A_ENV(t1)
+938E1E00 ,   // addi t4, t4, 1
+23AED701 ,   // sw   t4, F_REPI(a5)
+93860200 ,   // mv   a3, t0
+6FF01FF8 ,   // j    token
+// token_back:
+83A20700 ,   // lw   t0, F_PREV(a5)
+638E0200 ,   // beqz t0, token_end          ( the file's end )
+03A34700 ,   // lw   t1, F_BASE(a5)
+23AC6800 ,   // sw   t1, S_XFREE(a7)
+93870200 ,   // mv   a5, t0
+83A68700 ,   // lw   a3, F_CUR(a5)
+03A7C700 ,   // lw   a4, F_END(a5)
+6FF01FF6 ,   // j    token
+// token_end:
+6F00D02F ,   // RET
+
+// push_frame: read [t0, t1) next, its $names being of the call t2; t3 is to
+// be the stack's first free byte again after it.  Clobbers t4-t6.
+// push_frame:
+23A4D700 ,   // sw   a3, F_CUR(a5)
+83AE8801 ,   // lw   t4, S_XFREE(a7)
+138F0E02 ,   // addi t5, t4, F_SIZE
+83AFC801 ,   // lw   t6, S_XEND(a7)
+63E8EF03 ,   // bltu t6, t5, too_deep
+23A0FE00 ,   // sw   a5, F_PREV(t4)
+23A2CE01 ,   // sw   t3, F_BASE(t4)
+23A45E00 ,   // sw   t0, F_CUR(t4)
+23A66E00 ,   // sw   t1, F_END(t4)
+23A87E00 ,   // sw   t2, F_ENV(t4)
+23AA0E00 ,   // sw   zero, F_REP(t4)
+23ACE801 ,   // sw   t5, S_XFREE(a7)
+93870E00 ,   // mv   a5, t4
+93860200 ,   // mv   a3, t0
+13070300 ,   // mv   a4, t1
+6F00D02B ,   // RET
+// too_deep:
+93030600 ,   // ERROR m_deep, a2
+97120000 ,   //   +
+9382421E ,   //   +
+6F00807A ,   //   +
+
+// is_word: a0 = 1 if the token [a2, a3) is the bytes at t2 (which end with a
+// 0), else 0.  Clobbers t0-t3.
+// is_word:
+93020600 ,   // mv   t0, a2
+// is_word_byte:
+03C30300 ,   // lbu  t1, 0(t2)
+638CD200 ,   // beq  t0, a3, is_word_end
+03CE0200 ,   // lbu  t3, 0(t0)
+631CC301 ,   // bne  t1, t3, is_word_no
+93821200 ,   // addi t0, t0, 1
+93831300 ,   // addi t2, t2, 1
+6FF09FFE ,   // j    is_word_byte
+// is_word_end:
+13351300 ,   // seqz a0, t1
+6F005028 ,   // RET
+// is_word_no:
+13050000 ,   // li   a0, 0
+6F00D027 ,   // RET
+
+// find_macro: a1 = the macro whose name is [a2, a3), or 0.  Clobbers t0-t4.
+// find_macro:
+83A58800 ,   // lw   a1, S_MACROS(a7)
+3383C640 ,   // sub  t1, a3, a2
+// find_macro_next:
+638C0502 ,   // beqz a1, find_macro_end
+83A28500 ,   // lw   t0, M_LEN(a1)
+63946202 ,   // bne  t0, t1, find_macro_other
+83A34500 ,   // lw   t2, M_NAME(a1)
+130E0600 ,   // mv   t3, a2
+// find_macro_byte:
+6302DE02 ,   // beq  t3, a3, find_macro_end
+83C20300 ,   // lbu  t0, 0(t2)
+834E0E00 ,   // lbu  t4, 0(t3)
+6398D201 ,   // bne  t0, t4, find_macro_other
+93831300 ,   // addi t2, t2, 1
+130E1E00 ,   // addi t3, t3, 1
+6FF09FFE ,   // j    find_macro_byte
+// find_macro_other:
+83A50500 ,   // lw   a1, M_NEXT(a1)
+6FF0DFFC ,   // j    find_macro_next
+// find_macro_end:
+6F009023 ,   // RET
+
+// find_param: a0 = which parameter of the macro a1 has the name of t1 bytes
+// at t0, counting from 0; or -1.  Clobbers t2-t6.
+// find_param:
+13050000 ,   // li   a0, 0
+// find_param_next:
+83AFC500 ,   // lw   t6, M_NPARAMS(a1)
+6372F505 ,   // bgeu a0, t6, find_param_none
+93133500 ,   // slli t2, a0, 3
+B3837500 ,   // add  t2, a1, t2
+03AE0302 ,   // lw   t3, M_PARAMS+4(t2)
+63166E02 ,   // bne  t3, t1, find_param_other
+83A3C301 ,   // lw   t2, M_PARAMS(t2)
+138E0200 ,   // mv   t3, t0
+B38E6200 ,   // add  t4, t0, t1
+// find_param_byte:
+6304DE03 ,   // beq  t3, t4, find_param_end
+03CF0300 ,   // lbu  t5, 0(t2)
+834F0E00 ,   // lbu  t6, 0(t3)
+6318FF01 ,   // bne  t5, t6, find_param_other
+93831300 ,   // addi t2, t2, 1
+130E1E00 ,   // addi t3, t3, 1
+6FF09FFE ,   // j    find_param_byte
+// find_param_other:
+13051500 ,   // addi a0, a0, 1
+6FF0DFFB ,   // j    find_param_next
+// find_param_none:
+1305F0FF ,   // li   a0, -1
+// find_param_end:
+6F00501E ,   // RET
+
+// fam_defined: a0 = 1 if the t1 bytes at t0 are the name of a word of fam
+// (or a macro, or an immediate word, of fam's), else 0.  The name is packed
+// as the fam core packs the names of its table -- t2 = its bytes 0-3, t3 =
+// its bytes 4-7, lowest first -- and looked for there: 20 bytes for each
+// name, from s7 to s6.  A name that reads as a hex number is never a word:
+// the fam core takes it for the number.  Clobbers t0-t6, a1.
+// fam_defined:
+13050000 ,   // li   a0, 0
+93038000 ,   // li   t2, 8
+63E86308 ,   // bltu t2, t1, fam_defined_end( longer than any )
+93030000 ,   // li   t2, 0
+130E0000 ,   // li   t3, 0
+930E0000 ,   // li   t4, 0                  ( t4 = which byte )
+93051000 ,   // li   a1, 1                  ( a1 = 1 while every byte is a hex digit )
+// fam_defined_pack:
+63886E04 ,   // beq  t4, t1, fam_defined_packed
+338FD201 ,   // add  t5, t0, t4
+034F0F00 ,   // lbu  t5, 0(t5)
+930F0FFD ,   // addi t6, t5, -'0'
+93BFAF00 ,   // sltiu t6, t6, 10
+639A0F00 ,   // bnez t6, fam_defined_hex
+930FFFFB ,   // addi t6, t5, -'A'
+93BF6F00 ,   // sltiu t6, t6, 6
+63940F00 ,   // bnez t6, fam_defined_hex
+93050000 ,   // li   a1, 0
+// fam_defined_hex:
+93FF3E00 ,   // andi t6, t4, 3
+939F3F00 ,   // slli t6, t6, 3
+331FFF01 ,   // sll  t5, t5, t6
+930F4000 ,   // li   t6, 4
+63E6FE01 ,   // bltu t4, t6, fam_defined_lo
+336EEE01 ,   // or   t3, t3, t5
+6F008000 ,   // j    fam_defined_packed_one
+// fam_defined_lo:
+B3E3E301 ,   // or   t2, t2, t5
+// fam_defined_packed_one:
+938E1E00 ,   // addi t4, t4, 1
+6FF05FFB ,   // j    fam_defined_pack
+// fam_defined_packed:
+63960502 ,   // bnez a1, fam_defined_end
+938E0B00 ,   // mv   t4, s7
+// fam_defined_look:
+63F26E03 ,   // bgeu t4, s6, fam_defined_end
+03AF0E00 ,   // lw   t5, 0(t4)
+631A7F00 ,   // bne  t5, t2, fam_defined_other
+03AF4E00 ,   // lw   t5, 4(t4)
+6316CF01 ,   // bne  t5, t3, fam_defined_other
+13051000 ,   // li   a0, 1
+6F005015 ,   // RET
+// fam_defined_other:
+938E4E01 ,   // addi t4, t4, 20
+6FF01FFE ,   // j    fam_defined_look
+// fam_defined_end:
+6F009014 ,   // RET
+
+// lex: the next token of [a3, a4), after any whitespace and comments:
+// a0 = its kind, and it is [a2, a3).  At the end, a0 = 0 (and a2 = a3 = a4).
+// Clobbers t0-t6, a1.
+// lex:
+63F8E64C ,   // bgeu a3, a4, lex_end
 83C20600 ,   // lbu  t0, 0(a3)
 13030002 ,   // li   t1, ' '
 63826204 ,   // beq  t0, t1, skip
@@ -145,26 +1984,26 @@ E39862FE ,   // bne  t0, t1, name_end
 63866202 ,   // beq  t0, t1, skip
 13860600 ,   // mv   a2, a3                 ( a token, or a comment, starts here )
 1303F002 ,   // li   t1, '/'
-6394620A ,   // bne  t0, t1, token
+6394620A ,   // bne  t0, t1, lex_first
 138E1600 ,   // addi t3, a3, 1
-6370EE0A ,   // bgeu t3, a4, token
+6370EE0A ,   // bgeu t3, a4, lex_first
 034E0E00 ,   // lbu  t3, 0(t3)
 630C6E00 ,   // beq  t3, t1, line_comment   ( // )
 1303A002 ,   // li   t1, '*'
 63046E02 ,   // beq  t3, t1, block_comment  ( /* )
-6F00C008 ,   // j    token
+6F00C008 ,   // j    lex_first
 // skip:
 93861600 ,   // addi a3, a3, 1
-6FF0DFFA ,   // j    next
+6FF0DFFA ,   // j    lex
 
 // A // comment: to the end of the line.
 // line_comment:
 93861600 ,   // addi a3, a3, 1
-63FCE650 ,   // bgeu a3, a4, finish
+63FAE646 ,   // bgeu a3, a4, lex_end
 83C20600 ,   // lbu  t0, 0(a3)
 1303A000 ,   // li   t1, '\n'
 E39862FE ,   // bne  t0, t1, line_comment
-6FF05FF9 ,   // j    next
+6FF05FF9 ,   // j    lex
 
 // A /* comment: to its */, those of the comments inside it not counting.
 // block_comment:
@@ -190,74 +2029,72 @@ E30E73FC ,   // beq  t1, t2, block_open     ( /* )
 93862600 ,   // addi a3, a3, 2              ( */ )
 130EFEFF ,   // addi t3, t3, -1
 E3120EFC ,   // bnez t3, block_scan
-6FF05FF4 ,   // j    next
+6FF05FF4 ,   // j    lex
 // block_other:
 93861600 ,   // addi a3, a3, 1
 6FF09FFB ,   // j    block_scan
 // block_unclosed:
 93030600 ,   // ERROR m_comment, a2
 97120000 ,   //   +
-9382B283 ,   //   +
-6F008056 ,   //   +
+938292C2 ,   //   +
+6F00C056 ,   //   +
 
-// token: t0 = its first byte, which is at a3 and a2.
-// token:
+// lex_first: t0 = its first byte, which is at a3 and a2.
+// lex_first:
 13E30202 ,   // IS_NAME_START t0, ident
 1303F3F9 ,   //   +
 9303A001 ,   //   +
-636A7308 ,   //   +
+63687308 ,   //   +
 1303F005 ,   //   +
-63866208 ,   //   +
+63846208 ,   //   +
 138302FD ,   // addi t1, t0, -'0'
 9303A000 ,   // li   t2, 10
-636C730E ,   // bltu t1, t2, number
+6366730E ,   // bltu t1, t2, number
 13032002 ,   // li   t1, '"'
-638A6226 ,   // beq  t0, t1, string
+63826226 ,   // beq  t0, t1, string
 13037002 ,   // li   t1, '\''
-638C622A ,   // beq  t0, t1, char
+6382622A ,   // beq  t0, t1, char
 13034002 ,   // li   t1, '$'
-6382620A ,   // beq  t0, t1, param
+638E6208 ,   // beq  t0, t1, param
 
 // A punctuator: the first in the table, which has the longest first, that
 // is what the next bytes are.  An entry is its length and its bytes.
-170E0000 ,   // LA   t3, puncts
-130E4E6C ,   //   +
+171E0000 ,   // LA   t3, puncts
+130E0EAA ,   //   +
 // punct_try:
 834E0E00 ,   // lbu  t4, 0(t3)              ( t4 = this one's length )
-63820E04 ,   // beqz t4, punct_none         ( the table's end )
+63800E04 ,   // beqz t4, punct_none         ( the table's end )
 338FD601 ,   // add  t5, a3, t4
-636AE703 ,   // bltu a4, t5, punct_no       ( the file has not that many bytes )
+6368E703 ,   // bltu a4, t5, punct_no       ( the file has not that many bytes )
 130F0000 ,   // li   t5, 0                  ( t5 = how many bytes are the same )
 // punct_byte:
 3303EE01 ,   // add  t1, t3, t5
 03431300 ,   // lbu  t1, 1(t1)
 B383E601 ,   // add  t2, a3, t5
 83C30300 ,   // lbu  t2, 0(t2)
-631E7300 ,   // bne  t1, t2, punct_no
+631C7300 ,   // bne  t1, t2, punct_no
 130F1F00 ,   // addi t5, t5, 1
 E314DFFF ,   // bne  t5, t4, punct_byte
 B386D601 ,   // add  a3, a3, t4
-17050000 ,   // LA   a0, k_punct
-1305D575 ,   //   +
-6F00C038 ,   // j    emit
+13055000 ,   // li   a0, K_PUNCT
+6F00007F ,   // RET
 // punct_no:
 130E4E00 ,   // addi t3, t3, 4
-6FF0DFFB ,   // j    punct_try
+6FF01FFC ,   // j    punct_try
 // punct_none:
 13830200 ,   // mv   t1, t0
 93830600 ,   // ERROR m_character, a3
-97020000 ,   //   +
-93827275 ,   //   +
-6F00804C ,   //   +
+97120000 ,   //   +
+938292B4 ,   //   +
+6F00004D ,   //   +
 
 // An identifier.
 // ident:
-17050000 ,   // LA   a0, k_ident
-1305C571 ,   //   +
+13051000 ,   // li   a0, K_IDENT
 // name_rest: the rest of a name, and that is the token, of the kind in a0.
 // name_rest:
 93861600 ,   // addi a3, a3, 1
-63F0E636 ,   // bgeu a3, a4, emit
+63F8E634 ,   // bgeu a3, a4, lex_token
 83C20600 ,   // lbu  t0, 0(a3)
 13E30202 ,   // IS_NAME t0, name_rest
 1303F3F9 ,   //   +
@@ -268,32 +2105,30 @@ E36473FE ,   //   +
 E36E73FC ,   //   +
 1303F005 ,   //   +
 E38A62FC ,   //   +
-6F004033 ,   // j    emit
+6F00C079 ,   // RET
 
 // A parameter: $ and a name.
 // param:
 93861600 ,   // addi a3, a3, 1
-63F4E602 ,   // bgeu a3, a4, param_bad
+63F2E602 ,   // bgeu a3, a4, param_bad
 83C20600 ,   // lbu  t0, 0(a3)
-17050000 ,   // LA   a0, k_param
-1305356F ,   //   +
+13056000 ,   // li   a0, K_PARAM
 13E30202 ,   // IS_NAME_START t0, name_rest
 1303F3F9 ,   //   +
 9303A001 ,   //   +
-E36673FA ,   //   +
+E36873FA ,   //   +
 1303F005 ,   //   +
-E38262FA ,   //   +
+E38462FA ,   //   +
 // param_bad:
 93030600 ,   // ERROR m_dollar, a2
-97020000 ,   //   +
-9382527F ,   //   +
-6F000045 ,   //   +
+97120000 ,   //   +
+9382F2BE ,   //   +
+6F000046 ,   //   +
 
 // A number: decimal, or hex after 0x, or binary after 0b; a _ may stand
 // between two digits; and a name right after it is its suffix.
 // number:
-17050000 ,   // LA   a0, k_number
-1305A56A ,   //   +
+13052000 ,   // li   a0, K_NUMBER
 13030003 ,   // li   t1, '0'
 63906202 ,   // bne  t0, t1, decimal
 138E1600 ,   // addi t3, a3, 1
@@ -306,7 +2141,7 @@ E38262FA ,   //   +
 // decimal:
 93861600 ,   // addi a3, a3, 1
 // decimal_next:
-63F2E62C ,   // bgeu a3, a4, emit
+63FEE62A ,   // bgeu a3, a4, lex_token
 83C20600 ,   // lbu  t0, 0(a3)
 138302FD ,   // addi t1, t0, -'0'
 9303A000 ,   // li   t2, 10
@@ -324,10 +2159,10 @@ E36673FE ,   // bltu t1, t2, decimal
 13E30202 ,   // IS_NAME_START t0, name_rest
 1303F3F9 ,   //   +
 9303A001 ,   //   +
-E36073F2 ,   //   +
+E36473F2 ,   //   +
 1303F005 ,   //   +
-E38C62F0 ,   //   +
-6F008027 ,   // j    emit
+E38062F2 ,   //   +
+6F00806E ,   // RET
 
 // hex:
 93862600 ,   // addi a3, a3, 2
@@ -358,14 +2193,14 @@ E37473F8 ,   // bgeu t1, t2, suffix
 // hex_digit:
 930F1000 ,   // li   t6, 1
 93861600 ,   // addi a3, a3, 1
-63F6E620 ,   // bgeu a3, a4, emit
+63F2E620 ,   // bgeu a3, a4, lex_token
 83C20600 ,   // lbu  t0, 0(a3)
 6FF01FFA ,   // j    hex_next
 // hex_none:
 93030600 ,   // ERROR m_hex, a2
-97020000 ,   //   +
-9382B268 ,   //   +
-6F00C034 ,   //   +
+97120000 ,   //   +
+938292A8 ,   //   +
+6F000036 ,   //   +
 
 // binary:
 93862600 ,   // addi a3, a3, 2
@@ -390,80 +2225,78 @@ E37E7EF0 ,   // bgeu t3, t2, suffix
 // binary_digit:
 930F1000 ,   // li   t6, 1
 93861600 ,   // addi a3, a3, 1
-63F0E61A ,   // bgeu a3, a4, emit
+63FCE618 ,   // bgeu a3, a4, lex_token
 83C20600 ,   // lbu  t0, 0(a3)
 6FF09FFB ,   // j    binary_next
 // binary_none:
 93030600 ,   // ERROR m_binary, a2
-97020000 ,   //   +
-9382E263 ,   //   +
-6F00002E ,   //   +
+97120000 ,   //   +
+9382C2A3 ,   //   +
+6F00402F ,   //   +
 // binary_bad:
 13830200 ,   // mv   t1, t0
 93830600 ,   // ERROR m_binary_digit, a3
-97020000 ,   //   +
-9382C264 ,   //   +
-6F00C02C ,   //   +
+97120000 ,   //   +
+9382A2A4 ,   //   +
+6F00002E ,   //   +
 
 // A string: to the next ", on the same line.
 // string:
 93861600 ,   // addi a3, a3, 1
-63FCE602 ,   // bgeu a3, a4, string_unclosed
+63FAE602 ,   // bgeu a3, a4, string_unclosed
 83C20600 ,   // lbu  t0, 0(a3)
 1303A000 ,   // li   t1, '\n'
-63866202 ,   // beq  t0, t1, string_unclosed
+63846202 ,   // beq  t0, t1, string_unclosed
 13032002 ,   // li   t1, '"'
 638A6200 ,   // beq  t0, t1, string_end
 1303C005 ,   // li   t1, '\\'
 E39062FE ,   // bne  t0, t1, string
 930F0000 ,   // li   t6, 0                  ( an escape: come back to string )
-6F00C009 ,   // j    escape
+6F004009 ,   // j    escape
 // string_end:
 93861600 ,   // addi a3, a3, 1
-17050000 ,   // LA   a0, k_string
-1305D54F ,   //   +
-6F008013 ,   // j    emit
+13053000 ,   // li   a0, K_STRING
+6F00C05A ,   // RET
 // string_unclosed:
 93030600 ,   // ERROR m_string, a2
-97020000 ,   //   +
-93828252 ,   //   +
-6F000028 ,   //   +
+97120000 ,   //   +
+9382A292 ,   //   +
+6F008029 ,   //   +
 
 // A character: one byte, or one escape, between two '.
 // char:
 93861600 ,   // addi a3, a3, 1
-63FAE604 ,   // bgeu a3, a4, char_unclosed
+63F8E604 ,   // bgeu a3, a4, char_unclosed
 83C20600 ,   // lbu  t0, 0(a3)
 1303A000 ,   // li   t1, '\n'
-63846204 ,   // beq  t0, t1, char_unclosed
+63826204 ,   // beq  t0, t1, char_unclosed
 13037002 ,   // li   t1, '\''
-63886204 ,   // beq  t0, t1, char_size      ( '' has no byte )
+63866204 ,   // beq  t0, t1, char_size      ( '' has no byte )
 1303C005 ,   // li   t1, '\\'
 63966200 ,   // bne  t0, t1, char_close
 930F1000 ,   // li   t6, 1                  ( an escape: come back to char_close )
-6F000005 ,   // j    escape
+6F00C004 ,   // j    escape
 // char_close:
 93861600 ,   // addi a3, a3, 1
-63F4E602 ,   // bgeu a3, a4, char_unclosed
+63F2E602 ,   // bgeu a3, a4, char_unclosed
 83C20600 ,   // lbu  t0, 0(a3)
 1303A000 ,   // li   t1, '\n'
-638E6200 ,   // beq  t0, t1, char_unclosed
+638C6200 ,   // beq  t0, t1, char_unclosed
 13037002 ,   // li   t1, '\''
-63926202 ,   // bne  t0, t1, char_size      ( more than one byte )
+63906202 ,   // bne  t0, t1, char_size      ( more than one byte )
 93861600 ,   // addi a3, a3, 1
-17050000 ,   // LA   a0, k_char
-1305C549 ,   //   +
-6F00000D ,   // j    emit
+13054000 ,   // li   a0, K_CHAR
+6F008054 ,   // RET
 // char_unclosed:
 93030600 ,   // ERROR m_char, a2
-97020000 ,   //   +
-9382424D ,   //   +
-6F008021 ,   //   +
+97120000 ,   //   +
+9382A28D ,   //   +
+6F004023 ,   //   +
 // char_size:
 93030600 ,   // ERROR m_char_size, a2
-97020000 ,   //   +
-93827252 ,   //   +
-6F008020 ,   //   +
+97120000 ,   //   +
+9382D292 ,   //   +
+6F004022 ,   //   +
 
 // escape: a3 is at a \.  Check what is after it, and leave a3 at the
 // escape's last byte; then on to string (t6 = 0) or char_close (t6 = 1).
@@ -473,8 +2306,8 @@ E39062FE ,   // bne  t0, t1, string
 83420E00 ,   // lbu  t0, 0(t3)
 1303A000 ,   // li   t1, '\n'
 638A6208 ,   // beq  t0, t1, escape_unclosed
-970E0000 ,   // LA   t4, escapes
-938E0E44 ,   //   +
+971E0000 ,   // LA   t4, escapes
+938E4E83 ,   //   +
 // escape_try:
 03C30E00 ,   // lbu  t1, 0(t4)
 630A0300 ,   // beqz t1, escape_x
@@ -503,249 +2336,530 @@ E39A62FE ,   // bne  t0, t1, escape_try
 E39E0EFC ,   // bnez t4, escape_hex
 93863600 ,   // addi a3, a3, 3
 // escape_end:
-E3820FEC ,   // beqz t6, string
-6FF09FF3 ,   // j    char_close
+E3860FEC ,   // beqz t6, string
+6FF0DFF3 ,   // j    char_close
 // escape_bad:
 13830200 ,   // mv   t1, t0
 93830600 ,   // ERROR m_escape, a3
-97020000 ,   //   +
-9382C245 ,   //   +
-6F004017 ,   //   +
+97120000 ,   //   +
+93822286 ,   //   +
+6F000019 ,   //   +
 // escape_x_bad:
 93830600 ,   // ERROR m_escape_hex, a3
-97020000 ,   //   +
-93820246 ,   //   +
-6F004016 ,   //   +
+97120000 ,   //   +
+93826286 ,   //   +
+6F000018 ,   //   +
 // escape_unclosed:
 E39E0FF2 ,   // bnez t6, char_unclosed
-6FF01FED ,   // j    string_unclosed
+6FF05FED ,   // j    string_unclosed
 
-// emit: a token: [a2, a3), of the kind whose name a0 points to.  Write
-// "LINE:COLUMN KIND TEXT".
-// emit:
-93030600 ,   // mv   t2, a2
-930F0000 ,   // li   t6, 0
-6F00C009 ,   // j    print_pos
-// emit_kind:
-93020002 ,   // li   t0, ' '
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-130F0500 ,   // mv   t5, a0
-83420F00 ,   // PUTS
-638E0200 ,   //   +
-83C55800 ,   //   +
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-130F1F00 ,   //   +
-6FF05FFE ,   //   +
-93020002 ,   // li   t0, ' '
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-130F0600 ,   // mv   t5, a2
-// emit_text:
-83420F00 ,   // lbu  t0, 0(t5)
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-130F1F00 ,   // addi t5, t5, 1
-E314DFFE ,   // bne  t5, a3, emit_text
-9302A000 ,   // li   t0, '\n'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-6FF01FA9 ,   // j    next
+// lex_token:
+6F008047 ,   // RET
+// lex_end:
+13860600 ,   // mv   a2, a3
+13050000 ,   // li   a0, K_END
+6F00C046 ,   // RET
 
-// finish: the file's end.  The tokens are all there is to do: exit with 0.
-// finish:
-B7021000 ,   // li   t0, 0x100000           ( SiFive finisher )
-37530000 ,   // li   t1, 0x5555             ( PASS -> exit 0 )
-13035355 ,   //   +
-23A06200 ,   // sw   t1, 0(t0)
-// finish_spin:
-6F000000 ,   // j    finish_spin
+// puts: write the bytes at a1, up to a 0.  Clobbers t0, t3, t4, a1.
+// puts:
+83C20500 ,   // lbu  t0, 0(a1)
+63800202 ,   // beqz t0, puts_end
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93851500 ,   // addi a1, a1, 1
+6FF01FFE ,   // j    puts
+// puts_end:
+6F004044 ,   // RET
 
-// print_pos: write "LINE:COLUMN" for the byte t2 points to, counting the
-// file's lines up to it; then on to emit_kind (t6 = 0) or error_text
-// (t6 = 1).  Clobbers t0-t5 and a1; not a0 or a2.
-// print_pos:
-130E1000 ,   // li   t3, 1                  ( t3 = the line )
-938E0700 ,   // mv   t4, a5                 ( t4 = where it starts )
-138F0700 ,   // mv   t5, a5
-// pos_scan:
-63707F02 ,   // bgeu t5, t2, pos_found
-03430F00 ,   // lbu  t1, 0(t5)
-130F1F00 ,   // addi t5, t5, 1
-9302A000 ,   // li   t0, '\n'
-E31853FE ,   // bne  t1, t0, pos_scan
-130E1E00 ,   // addi t3, t3, 1
-930E0F00 ,   // mv   t4, t5
-6FF05FFE ,   // j    pos_scan
-// pos_found:
-B38ED341 ,   // sub  t4, t2, t4
-938E1E00 ,   // addi t4, t4, 1              ( t4 = the column )
-// Write t3 in decimal: for each power of ten, largest first, how many times
-// it can be taken away is a digit.  Then the same for t4, if it is not 0.
-// pos_number:
-170F0000 ,   // LA   t5, powers
-130F4F1F ,   //   +
+// put_span: write the bytes from a1 up to t1.  Clobbers t0, t3, t4, a1.
+// put_span:
+63F26502 ,   // bgeu a1, t1, put_span_end
+83C20500 ,   // lbu  t0, 0(a1)
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93851500 ,   // addi a1, a1, 1
+6FF01FFE ,   // j    put_span
+// put_span_end:
+6F00C041 ,   // RET
+
+// print_dec: write a1 in decimal: for each power of ten, largest first, how
+// many times it can be taken away is a digit.  Clobbers t0-t6, a1.
+// print_dec:
+97030000 ,   // LA   t2, powers
+93830366 ,   //   +
 93020000 ,   // li   t0, 0                  ( t0 = 0 until a digit is written )
-// pos_power:
-03230F00 ,   // lw   t1, 0(t5)
-93030000 ,   // li   t2, 0                  ( t2 = the digit )
-// pos_take:
-63686E00 ,   // bltu t3, t1, pos_digit
-330E6E40 ,   // sub  t3, t3, t1
-93831300 ,   // addi t2, t2, 1
-6FF05FFF ,   // j    pos_take
-// pos_digit:
-B3E27200 ,   // or   t0, t0, t2             ( no zeros before the first digit, )
-93352300 ,   // sltiu a1, t1, 2
-B3E2B200 ,   // or   t0, t0, a1             ( but the last digit always )
-638C0200 ,   // beqz t0, pos_no_digit
-93830303 ,   // addi t2, t2, '0'
-83C55800 ,   // PUTC t2
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23807800 ,   //   +
-// pos_no_digit:
-130F4F00 ,   // addi t5, t5, 4
-93051000 ,   // li   a1, 1
-E31EB3FA ,   // bne  t1, a1, pos_power
-63820E02 ,   // beqz t4, pos_end            ( that was the column )
-9302A003 ,   // li   t0, ':'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-138E0E00 ,   // mv   t3, t4
-930E0000 ,   // li   t4, 0
-6FF0DFF8 ,   // j    pos_number
-// pos_end:
-E38E0FEA ,   // beqz t6, emit_kind
-6F000005 ,   // j    error_text
-
-// error: t0 = the message, t2 = the byte it is about, t1 = a byte to put in
-// the message where it has a byte of value 1.  Write
-// "NAME:LINE:COLUMN: error: MESSAGE", and exit with 1.
-// error:
-13850200 ,   // mv   a0, t0
-13060300 ,   // mv   a2, t1
-130F0800 ,   // mv   t5, a6                 ( the file's name, up to its LF )
-// error_name:
-83420F00 ,   // lbu  t0, 0(t5)
-1303A000 ,   // li   t1, '\n'
-638E6200 ,   // beq  t0, t1, error_pos
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
+// print_dec_power:
+03A30300 ,   // lw   t1, 0(t2)
+130F0000 ,   // li   t5, 0                  ( t5 = the digit )
+// print_dec_take:
+63E86500 ,   // bltu a1, t1, print_dec_digit
+B3856540 ,   // sub  a1, a1, t1
 130F1F00 ,   // addi t5, t5, 1
-6FF01FFE ,   // j    error_name
+6FF05FFF ,   // j    print_dec_take
+// print_dec_digit:
+B3E2E201 ,   // or   t0, t0, t5             ( no zeros before the first digit, )
+933F2300 ,   // sltiu t6, t1, 2
+B3E2F201 ,   // or   t0, t0, t6             ( but the last digit always )
+638E0200 ,   // beqz t0, print_dec_next
+130F0F03 ,   // addi t5, t5, '0'
+B70E0010 ,   // PUTC t5
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+2380EE01 ,   //   +
+// print_dec_next:
+93834300 ,   // addi t2, t2, 4
+930F1000 ,   // li   t6, 1
+E31CF3FB ,   // bne  t1, t6, print_dec_power
+6F00003C ,   // RET
+
+// print_pos: write "LINE:COLUMN" for the byte t2 points to, in the file
+// whose first byte is at t0: the lines up to it are counted.  Clobbers
+// t0-t6, a1.
+// print_pos:
+13031000 ,   // li   t1, 1                  ( t1 = the line )
+138E0200 ,   // mv   t3, t0                 ( t3 = where it starts )
+// print_pos_scan:
+63F07202 ,   // bgeu t0, t2, print_pos_found
+83CE0200 ,   // lbu  t4, 0(t0)
+93821200 ,   // addi t0, t0, 1
+130FA000 ,   // li   t5, '\n'
+E398EEFF ,   // bne  t4, t5, print_pos_scan
+13031300 ,   // addi t1, t1, 1
+138E0200 ,   // mv   t3, t0
+6FF05FFE ,   // j    print_pos_scan
+// print_pos_found:
+338EC341 ,   // sub  t3, t2, t3
+130E1E00 ,   // addi t3, t3, 1
+23AAC807 ,   // sw   t3, S_E4(a7)           ( the column )
+93050300 ,   // mv   a1, t1
+1308C8FF ,   // CALL print_dec
+938F08C0 ,   //   +
+6366F831 ,   //   +
+930F8002 ,   //   +
+2320F801 ,   //   +
+6FF09FF5 ,   //   +
+9302A003 ,   // li   t0, ':'
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+83A54807 ,   // lw   a1, S_E4(a7)
+1308C8FF ,   // CALL print_dec
+938F08C0 ,   //   +
+636CF82D ,   //   +
+930F9002 ,   //   +
+2320F801 ,   //   +
+6FF05FF2 ,   //   +
+6F008033 ,   // RET
+
+// find_file: t0 = the file (of S_FILES) that the byte t2 points to is in;
+// the last one, if it is in none.  Clobbers t1, t3.
+// find_file:
+03A34800 ,   // lw   t1, S_NFILES(a7)
+93820808 ,   // addi t0, a7, S_FILES
+63020302 ,   // beqz t1, find_file_end      ( (there is always one) )
+// find_file_next:
+03AE4200 ,   // lw   t3, 4(t0)
+63E6C301 ,   // bltu t2, t3, find_file_other
+03AE8200 ,   // lw   t3, 8(t0)
+637A7E00 ,   // bgeu t3, t2, find_file_end  ( up to its end, and the end too )
+// find_file_other:
+1303F3FF ,   // addi t1, t1, -1
+63060300 ,   // beqz t1, find_file_end
+9382C200 ,   // addi t0, t0, 12
+6FF05FFE ,   // j    find_file_next
+// find_file_end:
+6F008030 ,   // RET
+
+// error: t0 = the message, t2 = the byte it is about, t1 = a byte for the
+// message.  Write "NAME:LINE:COLUMN: error: MESSAGE", and exit with 1.  In
+// the message a byte of value 1 is the byte, 2 the text from S_T0 to S_T1, 3
+// and 4 the numbers S_N1 and S_N2, and 5 the place S_POS2 as LINE:COLUMN.
+// error:
+23A45806 ,   // sw   t0, S_E1(a7)
+23A67806 ,   // sw   t2, S_E2(a7)
+23A66804 ,   // sw   t1, S_BYTE(a7)
+13880800 ,   // mv   a6, a7                 ( (nothing is come back to any more) )
+1308C8FF ,   // CALL find_file
+938F08C0 ,   //   +
+636EF827 ,   //   +
+930FA002 ,   //   +
+2320F801 ,   //   +
+6FF0DFFA ,   //   +
+23A85806 ,   // sw   t0, S_E3(a7)
+83A50200 ,   // lw   a1, 0(t0)              ( the file's name, up to its LF )
+// error_name:
+83C20500 ,   // lbu  t0, 0(a1)
+1303A000 ,   // li   t1, '\n'
+63806202 ,   // beq  t0, t1, error_pos
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93851500 ,   // addi a1, a1, 1
+6FF0DFFD ,   // j    error_name
 // error_pos:
 9302A003 ,   // li   t0, ':'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-930F1000 ,   // li   t6, 1
-6FF05FF0 ,   // j    print_pos
-// error_text:
-170F0000 ,   // LA   t5, m_error
-130F1F23 ,   //   +
-83420F00 ,   // PUTS
-638E0200 ,   //   +
-83C55800 ,   //   +
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-130F1F00 ,   //   +
-6FF05FFE ,   //   +
-130F0500 ,   // mv   t5, a0
-// error_byte:
-83420F00 ,   // lbu  t0, 0(t5)
-130F1F00 ,   // addi t5, t5, 1
-6386020C ,   // beqz t0, fail
-13031000 ,   // li   t1, 1
-638C6200 ,   // beq  t0, t1, error_insert
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-6FF0DFFD ,   // j    error_byte
-// The byte for the message, in a2: as it is if it can be seen, and
-// otherwise as \xNN.
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+83A3C806 ,   // lw   t2, S_E2(a7)
+83A20807 ,   // lw   t0, S_E3(a7)
+83A24200 ,   // lw   t0, 4(t0)
+1308C8FF ,   // CALL print_pos
+938F08C0 ,   //   +
+6368F821 ,   //   +
+930FB002 ,   //   +
+2320F801 ,   //   +
+6FF09FEB ,   //   +
+97050000 ,   // LA   a1, m_error
+9385355D ,   //   +
+1308C8FF ,   // CALL puts
+938F08C0 ,   //   +
+6368F81F ,   //   +
+930FC002 ,   //   +
+2320F801 ,   //   +
+6FF0DFDE ,   //   +
+// error_next:
+03A38806 ,   // lw   t1, S_E1(a7)
+83420300 ,   // lbu  t0, 0(t1)
+13031300 ,   // addi t1, t1, 1
+23A46806 ,   // sw   t1, S_E1(a7)
+63800220 ,   // beqz t0, fail
+13036000 ,   // li   t1, 6
+63EE6200 ,   // bltu t0, t1, error_insert
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+6FF01FFD ,   // j    error_next
 // error_insert:
-130306FE ,   // addi t1, a2, -0x20
-9303F005 ,   // li   t2, 0x5F
-637C7300 ,   // bgeu t1, t2, error_hex      ( not 0x20 to 0x7E )
-83C55800 ,   // PUTC a2
-93F50502 ,   //   +
-E38C05FE ,   //   +
-2380C800 ,   //   +
-6FF0DFFB ,   // j    error_byte
+9382F2FF ,   // addi t0, t0, -1
+638E020A ,   // beqz t0, error_byte
+9382F2FF ,   // addi t0, t0, -1
+63880204 ,   // beqz t0, error_text
+9382F2FF ,   // addi t0, t0, -1
+63860206 ,   // beqz t0, error_n1
+9382F2FF ,   // addi t0, t0, -1
+63820208 ,   // beqz t0, error_n2
+83A38804 ,   // lw   t2, S_POS2(a7)         ( a place )
+1308C8FF ,   // CALL find_file
+938F08C0 ,   //   +
+6360F819 ,   //   +
+930FD002 ,   //   +
+2320F801 ,   //   +
+6FF01FEB ,   //   +
+83A24200 ,   // lw   t0, 4(t0)
+1308C8FF ,   // CALL print_pos
+938F08C0 ,   //   +
+6362F817 ,   //   +
+930FE002 ,   //   +
+2320F801 ,   //   +
+6FF0DFE0 ,   //   +
+6FF05FF7 ,   // j    error_next
+// error_text:
+83A58803 ,   // lw   a1, S_T0(a7)
+03A3C803 ,   // lw   t1, S_T1(a7)
+1308C8FF ,   // CALL put_span
+938F08C0 ,   //   +
+6360F815 ,   //   +
+930FF002 ,   //   +
+2320F801 ,   //   +
+6FF05FD6 ,   //   +
+6FF01FF5 ,   // j    error_next
+// error_n1:
+83A50804 ,   // lw   a1, S_N1(a7)
+1308C8FF ,   // CALL print_dec
+938F08C0 ,   //   +
+6360F813 ,   //   +
+930F0003 ,   //   +
+2320F801 ,   //   +
+6FF0DFD6 ,   //   +
+6FF01FF3 ,   // j    error_next
+// error_n2:
+83A54804 ,   // lw   a1, S_N2(a7)
+1308C8FF ,   // CALL print_dec
+938F08C0 ,   //   +
+6360F811 ,   //   +
+930F1003 ,   //   +
+2320F801 ,   //   +
+6FF0DFD4 ,   //   +
+6FF01FF1 ,   // j    error_next
+// The byte: as it is if it can be seen, and otherwise as \xNN.
+// error_byte:
+83A3C804 ,   // lw   t2, S_BYTE(a7)
+138303FE ,   // addi t1, t2, -0x20
+9302F005 ,   // li   t0, 0x5F
+637E5300 ,   // bgeu t1, t0, error_hex      ( not 0x20 to 0x7E )
+B70E0010 ,   // PUTC t2
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23807E00 ,   //   +
+6FF09FEE ,   // j    error_next
 // error_hex:
 9302C005 ,   // li   t0, '\\'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
 93028007 ,   // li   t0, 'x'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-93524600 ,   // srli t0, a2, 4
-130E2000 ,   // li   t3, 2                  ( two digits, the high one first )
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93D24300 ,   // srli t0, t2, 4
+93052000 ,   // li   a1, 2                  ( two digits, the high one first )
 // error_hex_digit:
 93F2F200 ,   // andi t0, t0, 15
 1303A000 ,   // li   t1, 10
 63E46200 ,   // bltu t0, t1, error_hex_09
-93827200 ,   // addi t0, t0, 'A' - '0' - 10
+93827200 ,   // addi t0, t0, 7              ( A-F )
 // error_hex_09:
 93820203 ,   // addi t0, t0, '0'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-93020600 ,   // mv   t0, a2
-130EFEFF ,   // addi t3, t3, -1
-E31A0EFC ,   // bnez t3, error_hex_digit
-6FF09FF5 ,   // j    error_byte
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93820300 ,   // mv   t0, t2
+9385F5FF ,   // addi a1, a1, -1
+E39805FC ,   // bnez a1, error_hex_digit
+6FF09FE7 ,   // j    error_next
 
-// bad_marker: the line famc should have written is not as it should be.
+// What is wrong, but not at any place in a file.
 // bad_marker:
-170F0000 ,   // LA   t5, m_marker
-130F3F29 ,   //   +
-83420F00 ,   // PUTS
-638E0200 ,   //   +
-83C55800 ,   //   +
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
-130F1F00 ,   //   +
-6FF05FFE ,   //   +
+97150000 ,   // FATAL m_marker
+9385258C ,   //   +
+6F008005 ,   //   +
+// fatal_first:
+97150000 ,   // FATAL m_first
+9385358F ,   //   +
+6F00C004 ,   //   +
+// fatal_files:
+97150000 ,   // FATAL m_files
+93857592 ,   //   +
+6F000004 ,   //   +
+// fatal_macros:
+97150000 ,   // FATAL m_macros
+93854593 ,   //   +
+6F004003 ,   //   +
+// fatal_memory:
+97150000 ,   // FATAL m_memory
+9385D593 ,   //   +
+6F008002 ,   //   +
+// fatal_brackets:
+97150000 ,   // FATAL m_brackets
+93854594 ,   //   +
+6F00C001 ,   //   +
+// fatal_nesting:
+97150000 ,   // FATAL m_nesting
+93858595 ,   //   +
+6F000001 ,   //   +
+// fatal_internal:
+97150000 ,   // FATAL m_internal
+93850597 ,   //   +
+6F004000 ,   //   +
+// fatal: write the bytes at a1, up to a 0, and stop.  (No CALL: it may be
+// the CALLs that have gone wrong.)
+// fatal:
+83C20500 ,   // lbu  t0, 0(a1)
+63800202 ,   // beqz t0, fail
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
+93851500 ,   // addi a1, a1, 1
+6FF01FFE ,   // j    fatal
 // fail: end the line, and exit with 1.
 // fail:
 9302A000 ,   // li   t0, '\n'
-83C55800 ,   // PUTC t0
-93F50502 ,   //   +
-E38C05FE ,   //   +
-23805800 ,   //   +
+B70E0010 ,   // PUTC t0
+03CE5E00 ,   //   +
+137E0E02 ,   //   +
+E30C0EFE ,   //   +
+23805E00 ,   //   +
 B7021000 ,   // li   t0, 0x100000           ( SiFive finisher )
 37330100 ,   // li   t1, 0x13333            ( FAIL -> exit 1 )
 13033333 ,   //   +
 23A06200 ,   // sw   t1, 0(t0)
 // fail_spin:
 6F000000 ,   // j    fail_spin
+// exit_ok: exit with 0.
+// exit_ok:
+B7021000 ,   // li   t0, 0x100000           ( SiFive finisher )
+37530000 ,   // li   t1, 0x5555             ( PASS -> exit 0 )
+13035355 ,   //   +
+23A06200 ,   // sw   t1, 0(t0)
+// exit_ok_spin:
+6F000000 ,   // j    exit_ok_spin
 
-// The powers of ten, for print_pos.
+// dispatch: RET comes here: to the place after the CALL whose number is on
+// top of the return-id stack.
+// dispatch:
+832F0800 ,   // lw   t6, 0(a6)
+13084800 ,   // addi a6, a6, 4
+130F8001 ,   // BST  0, %(N_CALLS - 1)
+6394EF01 ,   //   +
+6FE09FE6 ,   //   +
+63C2EF11 ,   //   +
+130F5002 ,   //   +
+6384EFB7 ,   //   +
+63CCEF07 ,   //   +
+130FB002 ,   //   +
+E384EFD7 ,   //   +
+63CCEF03 ,   //   +
+130FE002 ,   //   +
+E384EFE1 ,   //   +
+63CCEF01 ,   //   +
+130F0003 ,   //   +
+E380EFE5 ,   //   +
+63C4EF01 ,   //   +
+6FF09FE5 ,   //   +
+6FF05FE1 ,   //   +
+130FC002 ,   //   +
+E38EEFD5 ,   //   +
+63C4EF01 ,   //   +
+6FF05FDC ,   //   +
+6FF01FF3 ,   //   +
+130F8002 ,   //   +
+E386EFC3 ,   //   +
+63CCEF01 ,   //   +
+130F9002 ,   //   +
+E38AEFC5 ,   //   +
+63C4EF01 ,   //   +
+6FF09FCA ,   //   +
+6FF01FF1 ,   //   +
+130F6002 ,   //   +
+6388EFBB ,   //   +
+63C4EF01 ,   //   +
+6FF08FBE ,   //   +
+6FF0DFEF ,   //   +
+130FE001 ,   //   +
+6382EF87 ,   //   +
+63CCEF03 ,   //   +
+130F1002 ,   //   +
+638AEF9D ,   //   +
+63CCEF01 ,   //   +
+130F3002 ,   //   +
+638AEFA5 ,   //   +
+63C4EF01 ,   //   +
+6FF00FA7 ,   //   +
+6FF00F9F ,   //   +
+130FF001 ,   //   +
+6380EF87 ,   //   +
+63C4EF01 ,   //   +
+6FF0CF8B ,   //   +
+6FF0DFEB ,   //   +
+130FB001 ,   //   +
+6394EF01 ,   //   +
+6FE09FE9 ,   //   +
+63CEEF01 ,   //   +
+130FC001 ,   //   +
+6394EF01 ,   //   +
+6FE05FED ,   //   +
+63C4EF01 ,   //   +
+6FE05FF1 ,   //   +
+6FF05FE9 ,   //   +
+130F9001 ,   //   +
+6394EF01 ,   //   +
+6FE05FDD ,   //   +
+63C4EF01 ,   //   +
+6FE01FE2 ,   //   +
+6FF0DFE7 ,   //   +
+130FB000 ,   //   +
+6394EF01 ,   //   +
+6FE0CFF0 ,   //   +
+63CAEF09 ,   //   +
+130F1001 ,   //   +
+6394EF01 ,   //   +
+6FE0DF98 ,   //   +
+63C2EF05 ,   //   +
+130F4001 ,   //   +
+6394EF01 ,   //   +
+6FE05FB8 ,   //   +
+63CEEF01 ,   //   +
+130F6001 ,   //   +
+6394EF01 ,   //   +
+6FE0DFC9 ,   //   +
+63C4EF01 ,   //   +
+6FE05FCE ,   //   +
+6FE0DFC6 ,   //   +
+130F2001 ,   //   +
+6394EF01 ,   //   +
+6FE01FA2 ,   //   +
+63C4EF01 ,   //   +
+6FE01FAD ,   //   +
+6FF0DFE1 ,   //   +
+130FE000 ,   //   +
+6394EF01 ,   //   +
+6FE0DF80 ,   //   +
+63CEEF01 ,   //   +
+130FF000 ,   //   +
+6394EF01 ,   //   +
+6FE05F84 ,   //   +
+63C4EF01 ,   //   +
+6FE0DF8A ,   //   +
+6FF05FDF ,   //   +
+130FC000 ,   //   +
+6394EF01 ,   //   +
+6FE04FED ,   //   +
+63C4EF01 ,   //   +
+6FE04FEF ,   //   +
+6FF0DFDD ,   //   +
+130F5000 ,   //   +
+6394EF01 ,   //   +
+6FE0CF9B ,   //   +
+63C2EF05 ,   //   +
+130F8000 ,   //   +
+6394EF01 ,   //   +
+6FE00FA6 ,   //   +
+63CEEF01 ,   //   +
+130F9000 ,   //   +
+6394EF01 ,   //   +
+6FE00FD7 ,   //   +
+63C4EF01 ,   //   +
+6FE04FD9 ,   //   +
+6FF05FDA ,   //   +
+130F6000 ,   //   +
+6394EF01 ,   //   +
+6FE00F9F ,   //   +
+63C4EF01 ,   //   +
+6FE00FA1 ,   //   +
+6FF0DFD8 ,   //   +
+130F2000 ,   //   +
+6394EF01 ,   //   +
+6FE0CF81 ,   //   +
+63CEEF01 ,   //   +
+130F3000 ,   //   +
+6394EF01 ,   //   +
+6FE08F84 ,   //   +
+63C4EF01 ,   //   +
+6FE0CF8E ,   //   +
+6FF05FD6 ,   //   +
+130F0000 ,   //   +
+6394EF01 ,   //   +
+6FD05FF3 ,   //   +
+63C4EF01 ,   //   +
+6FD0DFF5 ,   //   +
+6FF0DFD4 ,   //   +
+
+// The powers of ten, for print_dec.
 // powers:
 00CA9A3B ,   // .word 1000000000, 100000000, 10000000, 1000000, 100000
 00E1F505 ,   //   +
@@ -813,145 +2927,492 @@ E8030000 ,   //   +
 6E747230 ,   // .asciz "ntr0\\\"'"
 5C222700 ,   //   +
 
+// Words of the macro language, and of what a file becomes.
+// s_macro:
+6D616372 ,   // .asciz "macro"
+// s_use:
+// .asciz "use"
+6F007573 ,   //   +
+// s_check:
+// .asciz "fam: i "
+65006661 ,   //   +
+6D3A2069 ,   //   +
+
 // The kinds of token, as --tokens names them.
 // k_ident:
-6964656E ,   // .asciz "ident"
+// .asciz "ident"
+20006964 ,   //   +
+656E7400 ,   //   +
 // k_number:
-// .asciz "number"
-74006E75 ,   //   +
-6D626572 ,   //   +
+6E756D62 ,   // .asciz "number"
 // k_string:
 // .asciz "string"
-00737472 ,   //   +
-696E6700 ,   //   +
+65720073 ,   //   +
+7472696E ,   //   +
 // k_char:
-63686172 ,   // .asciz "char"
+// .asciz "char"
+67006368 ,   //   +
 // k_punct:
 // .asciz "punct"
-0070756E ,   //   +
+61720070 ,   //   +
+756E6374 ,   //   +
 // k_param:
 // .asciz "param"
-63740070 ,   //   +
-6172616D ,   //   +
+00706172 ,   //   +
 
-// The messages.  \1 is where a byte goes.
+// The messages.  \1 is where a byte goes, \2 some text of the file, \3 and
+// \4 numbers, \5 a place.
 // m_error:
 // .asciz ": error: "
-003A2065 ,   //   +
-72726F72 ,   //   +
+616D003A ,   //   +
+20657272 ,   //   +
+6F723A20 ,   //   +
 // m_character:
 // .asciz "unexpected character '\1'"
-3A200075 ,   //   +
-6E657870 ,   //   +
-65637465 ,   //   +
-64206368 ,   //   +
-61726163 ,   //   +
-74657220 ,   //   +
-27012700 ,   //   +
-// m_string:
-756E7465 ,   // .asciz "unterminated string"
-726D696E ,   //   +
-61746564 ,   //   +
-20737472 ,   //   +
-696E6700 ,   //   +
-// m_char:
-756E7465 ,   // .asciz "unterminated character"
-726D696E ,   //   +
-61746564 ,   //   +
-20636861 ,   //   +
-72616374 ,   //   +
-// m_comment:
-// .asciz "unterminated comment"
-65720075 ,   //   +
-6E746572 ,   //   +
-6D696E61 ,   //   +
-74656420 ,   //   +
-636F6D6D ,   //   +
-656E7400 ,   //   +
-// m_escape:
-756E6B6E ,   // .asciz "unknown escape '\\\1'"
-6F776E20 ,   //   +
-65736361 ,   //   +
-70652027 ,   //   +
-5C012700 ,   //   +
-// m_escape_hex:
-65787065 ,   // .asciz "expected two hex digits after '\\x'"
-63746564 ,   //   +
-2074776F ,   //   +
-20686578 ,   //   +
-20646967 ,   //   +
-69747320 ,   //   +
-61667465 ,   //   +
-7220275C ,   //   +
-// m_char_size:
-// .asciz "a character literal is one byte"
-78270061 ,   //   +
-20636861 ,   //   +
-72616374 ,   //   +
-6572206C ,   //   +
-69746572 ,   //   +
-616C2069 ,   //   +
-73206F6E ,   //   +
-65206279 ,   //   +
-// m_hex:
-// .asciz "expected hex digits after '0x'"
-74650065 ,   //   +
+00756E65 ,   //   +
 78706563 ,   //   +
 74656420 ,   //   +
-68657820 ,   //   +
-64696769 ,   //   +
-74732061 ,   //   +
-66746572 ,   //   +
-20273078 ,   //   +
-// m_binary:
-// .asciz "expected binary digits after '0b'"
+63686172 ,   //   +
+61637465 ,   //   +
+72202701 ,   //   +
+// m_string:
+// .asciz "unterminated string"
+2700756E ,   //   +
+7465726D ,   //   +
+696E6174 ,   //   +
+65642073 ,   //   +
+7472696E ,   //   +
+// m_char:
+// .asciz "unterminated character"
+6700756E ,   //   +
+7465726D ,   //   +
+696E6174 ,   //   +
+65642063 ,   //   +
+68617261 ,   //   +
+63746572 ,   //   +
+// m_comment:
+// .asciz "unterminated comment"
+00756E74 ,   //   +
+65726D69 ,   //   +
+6E617465 ,   //   +
+6420636F ,   //   +
+6D6D656E ,   //   +
+// m_escape:
+// .asciz "unknown escape '\\\1'"
+7400756E ,   //   +
+6B6E6F77 ,   //   +
+6E206573 ,   //   +
+63617065 ,   //   +
+20275C01 ,   //   +
+// m_escape_hex:
+// .asciz "expected two hex digits after '\\x'"
 27006578 ,   //   +
 70656374 ,   //   +
-65642062 ,   //   +
-696E6172 ,   //   +
-79206469 ,   //   +
+65642074 ,   //   +
+776F2068 ,   //   +
+65782064 ,   //   +
+69676974 ,   //   +
+73206166 ,   //   +
+74657220 ,   //   +
+275C7827 ,   //   +
+// m_char_size:
+// .asciz "a character literal is one byte"
+00612063 ,   //   +
+68617261 ,   //   +
+63746572 ,   //   +
+206C6974 ,   //   +
+6572616C ,   //   +
+20697320 ,   //   +
+6F6E6520 ,   //   +
+62797465 ,   //   +
+// m_hex:
+// .asciz "expected hex digits after '0x'"
+00657870 ,   //   +
+65637465 ,   //   +
+64206865 ,   //   +
+78206469 ,   //   +
 67697473 ,   //   +
 20616674 ,   //   +
 65722027 ,   //   +
-30622700 ,   //   +
-// m_binary_digit:
-696E7661 ,   // .asciz "invalid digit '\1' in a binary number"
-6C696420 ,   //   +
+30782700 ,   //   +
+// m_binary:
+65787065 ,   // .asciz "expected binary digits after '0b'"
+63746564 ,   //   +
+2062696E ,   //   +
+61727920 ,   //   +
 64696769 ,   //   +
-74202701 ,   //   +
-2720696E ,   //   +
-20612062 ,   //   +
-696E6172 ,   //   +
-79206E75 ,   //   +
-6D626572 ,   //   +
+74732061 ,   //   +
+66746572 ,   //   +
+20273062 ,   //   +
+// m_binary_digit:
+// .asciz "invalid digit '\1' in a binary number"
+2700696E ,   //   +
+76616C69 ,   //   +
+64206469 ,   //   +
+67697420 ,   //   +
+27012720 ,   //   +
+696E2061 ,   //   +
+2062696E ,   //   +
+61727920 ,   //   +
+6E756D62 ,   //   +
 // m_dollar:
 // .asciz "expected a name after '$'"
-00657870 ,   //   +
-65637465 ,   //   +
-64206120 ,   //   +
-6E616D65 ,   //   +
-20616674 ,   //   +
-65722027 ,   //   +
-// m_marker:
-// .asciz "famfile: the line before the file is not as tools/famc writes it"
-24270066 ,   //   +
-616D6669 ,   //   +
-6C653A20 ,   //   +
-74686520 ,   //   +
-6C696E65 ,   //   +
-20626566 ,   //   +
-6F726520 ,   //   +
-74686520 ,   //   +
-66696C65 ,   //   +
+65720065 ,   //   +
+78706563 ,   //   +
+74656420 ,   //   +
+61206E61 ,   //   +
+6D652061 ,   //   +
+66746572 ,   //   +
+20272427 ,   //   +
+// m_meaning:
+// .asciz "'\2' has no meaning here"
+00270227 ,   //   +
+20686173 ,   //   +
+206E6F20 ,   //   +
+6D65616E ,   //   +
+696E6720 ,   //   +
+68657265 ,   //   +
+// m_undefined:
+// .asciz "'\2' is not defined"
+00270227 ,   //   +
 20697320 ,   //   +
 6E6F7420 ,   //   +
-61732074 ,   //   +
-6F6F6C73 ,   //   +
-2F66616D ,   //   +
-63207772 ,   //   +
-69746573 ,   //   +
-20697400 ,   //   +
+64656669 ,   //   +
+6E656400 ,   //   +
+// m_fit:
+0220646F ,   // .asciz "\2 does not fit in 32 bits"
+6573206E ,   //   +
+6F742066 ,   //   +
+69742069 ,   //   +
+6E203332 ,   //   +
+20626974 ,   //   +
+// m_unmatched:
+// .asciz "unmatched '\2'"
+7300756E ,   //   +
+6D617463 ,   //   +
+68656420 ,   //   +
+27022700 ,   //   +
+// m_close:
+65787065 ,   // .asciz "expected '\1' to close the '\2' at \5"
+63746564 ,   //   +
+20270127 ,   //   +
+20746F20 ,   //   +
+636C6F73 ,   //   +
+65207468 ,   //   +
+65202702 ,   //   +
+27206174 ,   //   +
+// m_def_name:
+// .asciz "expected a name after 'macro'"
+20050065 ,   //   +
+78706563 ,   //   +
+74656420 ,   //   +
+61206E61 ,   //   +
+6D652061 ,   //   +
+66746572 ,   //   +
+20276D61 ,   //   +
+63726F27 ,   //   +
+// m_def_twice:
+// .asciz "macro '\2' is already defined"
+006D6163 ,   //   +
+726F2027 ,   //   +
+02272069 ,   //   +
+7320616C ,   //   +
+72656164 ,   //   +
+79206465 ,   //   +
+66696E65 ,   //   +
+// m_def_paren:
+// .asciz "expected '(' after the macro's name"
+64006578 ,   //   +
+70656374 ,   //   +
+65642027 ,   //   +
+28272061 ,   //   +
+66746572 ,   //   +
+20746865 ,   //   +
+206D6163 ,   //   +
+726F2773 ,   //   +
+206E616D ,   //   +
+// m_def_param:
+// .asciz "expected a parameter's name"
+65006578 ,   //   +
+70656374 ,   //   +
+65642061 ,   //   +
+20706172 ,   //   +
+616D6574 ,   //   +
+65722773 ,   //   +
+206E616D ,   //   +
+// m_def_comma:
+// .asciz "expected ',' or ')'"
+65006578 ,   //   +
+70656374 ,   //   +
+65642027 ,   //   +
+2C27206F ,   //   +
+72202729 ,   //   +
+// m_def_var_last:
+// .asciz "only the last parameter can have '...'"
+27006F6E ,   //   +
+6C792074 ,   //   +
+6865206C ,   //   +
+61737420 ,   //   +
+70617261 ,   //   +
+6D657465 ,   //   +
+72206361 ,   //   +
+6E206861 ,   //   +
+76652027 ,   //   +
+2E2E2E27 ,   //   +
+// m_def_param_twice:
+// .asciz "parameter '\2' is named twice"
+00706172 ,   //   +
+616D6574 ,   //   +
+65722027 ,   //   +
+02272069 ,   //   +
+73206E61 ,   //   +
+6D656420 ,   //   +
+74776963 ,   //   +
+// m_def_body:
+// .asciz "expected '{' to begin the macro's body"
+65006578 ,   //   +
+70656374 ,   //   +
+65642027 ,   //   +
+7B272074 ,   //   +
+6F206265 ,   //   +
+67696E20 ,   //   +
+74686520 ,   //   +
+6D616372 ,   //   +
+6F277320 ,   //   +
+626F6479 ,   //   +
+// m_call_paren:
+// .asciz "expected '(' after macro '\2'"
+00657870 ,   //   +
+65637465 ,   //   +
+64202728 ,   //   +
+27206166 ,   //   +
+74657220 ,   //   +
+6D616372 ,   //   +
+6F202702 ,   //   +
+// m_count:
+// .asciz "wrong number of arguments for macro '\2': expected \3, got \4"
+27007772 ,   //   +
+6F6E6720 ,   //   +
+6E756D62 ,   //   +
+6572206F ,   //   +
+66206172 ,   //   +
+67756D65 ,   //   +
+6E747320 ,   //   +
+666F7220 ,   //   +
+6D616372 ,   //   +
+6F202702 ,   //   +
+273A2065 ,   //   +
+78706563 ,   //   +
+74656420 ,   //   +
+032C2067 ,   //   +
+6F742004 ,   //   +
+// m_count_var:
+// .asciz "wrong number of arguments for macro '\2': expected at least \3, got \4"
+0077726F ,   //   +
+6E67206E ,   //   +
+756D6265 ,   //   +
+72206F66 ,   //   +
+20617267 ,   //   +
+756D656E ,   //   +
+74732066 ,   //   +
+6F72206D ,   //   +
+6163726F ,   //   +
+20270227 ,   //   +
+3A206578 ,   //   +
+70656374 ,   //   +
+65642061 ,   //   +
+74206C65 ,   //   +
+61737420 ,   //   +
+032C2067 ,   //   +
+6F742004 ,   //   +
+// m_param_unknown:
+// .asciz "'\2' is not a parameter of this macro"
+00270227 ,   //   +
+20697320 ,   //   +
+6E6F7420 ,   //   +
+61207061 ,   //   +
+72616D65 ,   //   +
+74657220 ,   //   +
+6F662074 ,   //   +
+68697320 ,   //   +
+6D616372 ,   //   +
+// m_param_outside:
+// .asciz "'\2' is only allowed in a macro's body"
+6F002702 ,   //   +
+27206973 ,   //   +
+206F6E6C ,   //   +
+7920616C ,   //   +
+6C6F7765 ,   //   +
+6420696E ,   //   +
+2061206D ,   //   +
+6163726F ,   //   +
+27732062 ,   //   +
+6F647900 ,   //   +
+// m_no_block:
+65787065 ,   // .asciz "expected '{' after '\2...'"
+63746564 ,   //   +
+20277B27 ,   //   +
+20616674 ,   //   +
+65722027 ,   //   +
+022E2E2E ,   //   +
+// m_not_var:
+// .asciz "'\2' is not a parameter with '...'"
+27002702 ,   //   +
+27206973 ,   //   +
+206E6F74 ,   //   +
+20612070 ,   //   +
+6172616D ,   //   +
+65746572 ,   //   +
+20776974 ,   //   +
+6820272E ,   //   +
+2E2E2700 ,   //   +
+// m_deep:
+6D616372 ,   // .asciz "macro expansion is too deep (in macro '\2')"
+6F206578 ,   //   +
+70616E73 ,   //   +
+696F6E20 ,   //   +
+69732074 ,   //   +
+6F6F2064 ,   //   +
+65657020 ,   //   +
+28696E20 ,   //   +
+6D616372 ,   //   +
+6F202702 ,   //   +
+// m_use_path:
+// .asciz "expected a path after 'use': file::name or file::*"
+27290065 ,   //   +
+78706563 ,   //   +
+74656420 ,   //   +
+61207061 ,   //   +
+74682061 ,   //   +
+66746572 ,   //   +
+20277573 ,   //   +
+65273A20 ,   //   +
+66696C65 ,   //   +
+3A3A6E61 ,   //   +
+6D65206F ,   //   +
+72206669 ,   //   +
+6C653A3A ,   //   +
+// m_use_end:
+// .asciz "expected '::' or ';' in a use statement"
+2A006578 ,   //   +
+70656374 ,   //   +
+65642027 ,   //   +
+3A3A2720 ,   //   +
+6F722027 ,   //   +
+3B272069 ,   //   +
+6E206120 ,   //   +
+75736520 ,   //   +
+73746174 ,   //   +
+656D656E ,   //   +
+// m_use_item:
+// .asciz "a use statement names a file and something in it: file::name or file::*"
+74006120 ,   //   +
+75736520 ,   //   +
+73746174 ,   //   +
+656D656E ,   //   +
+74206E61 ,   //   +
+6D657320 ,   //   +
+61206669 ,   //   +
+6C652061 ,   //   +
+6E642073 ,   //   +
+6F6D6574 ,   //   +
+68696E67 ,   //   +
+20696E20 ,   //   +
+69743A20 ,   //   +
+66696C65 ,   //   +
+3A3A6E61 ,   //   +
+6D65206F ,   //   +
+72206669 ,   //   +
+6C653A3A ,   //   +
+// m_marker:
+// .asciz "fam: the line before the file is not as tools/famc writes it"
+2A006661 ,   //   +
+6D3A2074 ,   //   +
+6865206C ,   //   +
+696E6520 ,   //   +
+6265666F ,   //   +
+72652074 ,   //   +
+68652066 ,   //   +
+696C6520 ,   //   +
+6973206E ,   //   +
+6F742061 ,   //   +
+7320746F ,   //   +
+6F6C732F ,   //   +
+66616D63 ,   //   +
+20777269 ,   //   +
+74657320 ,   //   +
+// m_first:
+// .asciz "fam: the macro core must be the first to use the library's heap"
+69740066 ,   //   +
+616D3A20 ,   //   +
+74686520 ,   //   +
+6D616372 ,   //   +
+6F20636F ,   //   +
+7265206D ,   //   +
+75737420 ,   //   +
+62652074 ,   //   +
+68652066 ,   //   +
+69727374 ,   //   +
+20746F20 ,   //   +
+75736520 ,   //   +
+74686520 ,   //   +
+6C696272 ,   //   +
+61727927 ,   //   +
+73206865 ,   //   +
+// m_files:
+// .asciz "fam: too many .fam files"
+61700066 ,   //   +
+616D3A20 ,   //   +
+746F6F20 ,   //   +
+6D616E79 ,   //   +
+202E6661 ,   //   +
+6D206669 ,   //   +
+6C657300 ,   //   +
+// m_macros:
+66616D3A ,   // .asciz "fam: too many macros"
+20746F6F ,   //   +
+206D616E ,   //   +
+79206D61 ,   //   +
+63726F73 ,   //   +
+// m_memory:
+// .asciz "fam: out of memory"
+0066616D ,   //   +
+3A206F75 ,   //   +
+74206F66 ,   //   +
+206D656D ,   //   +
+6F727900 ,   //   +
+// m_brackets:
+66616D3A ,   // .asciz "fam: brackets nested too deeply"
+20627261 ,   //   +
+636B6574 ,   //   +
+73206E65 ,   //   +
+73746564 ,   //   +
+20746F6F ,   //   +
+20646565 ,   //   +
+706C7900 ,   //   +
+// m_nesting:
+66616D3A ,   // .asciz "fam: too much is being read at once"
+20746F6F ,   //   +
+206D7563 ,   //   +
+68206973 ,   //   +
+20626569 ,   //   +
+6E672072 ,   //   +
+65616420 ,   //   +
+6174206F ,   //   +
+6E636500 ,   //   +
+// m_internal:
+66616D3A ,   // .asciz "fam: the macro core has gone wrong"
+20746865 ,   //   +
+206D6163 ,   //   +
+726F2063 ,   //   +
+6F726520 ,   //   +
+68617320 ,   //   +
+676F6E65 ,   //   +
+2077726F ,   //   +
 // .balign 4, 0
+6E670000 ,   //   +
+// done: back to the fam core, which reads on from s1.
+// done:
 ;
 
 use base::*;

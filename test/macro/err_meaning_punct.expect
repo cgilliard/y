@@ -1,0 +1,2 @@
+test/macro/err_meaning_punct.fam:1:3: error: '+' has no meaning here
+exit 1

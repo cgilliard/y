@@ -1,0 +1,2 @@
+test/macro/err_def_param_twice.fam:1:15: error: parameter 'a' is named twice
+exit 1

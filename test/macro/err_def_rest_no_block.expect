@@ -1,0 +1,2 @@
+test/macro/err_def_rest_no_block.fam:1:23: error: expected '{' after '$a...'
+exit 1

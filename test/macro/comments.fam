@@ -1,0 +1,6 @@
+/* a block comment
+   /* with one inside it */
+   macro hidden() { no }
+*/
+macro shown() { yes } // and a line comment
+shown() /* between */ shown()

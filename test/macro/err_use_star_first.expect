@@ -1,0 +1,2 @@
+test/macro/err_use_star_first.fam:1:5: error: expected a path after 'use': file::name or file::*
+exit 1

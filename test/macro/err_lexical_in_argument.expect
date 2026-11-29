@@ -1,0 +1,2 @@
+test/macro/err_lexical_in_argument.fam:2:6: error: unexpected character '@'
+exit 1

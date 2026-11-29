@@ -1,0 +1,5 @@
+// a macro that becomes a name that is no word of fam: the place is in the macro
+use base::*;
+macro oops() {
+    init nosuch }
+oops()

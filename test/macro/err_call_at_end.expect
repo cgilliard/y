@@ -1,0 +1,2 @@
+test/macro/err_call_at_end.fam:2:13: error: expected '(' after macro 'f'
+exit 1

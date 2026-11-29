@@ -1,0 +1,2 @@
+test/macro/err_dollar_outside.fam:2:3: error: '$x' is only allowed in a macro's body
+exit 1

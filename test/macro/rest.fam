@@ -1,0 +1,17 @@
+// a parameter with ... has all the arguments that are left
+macro all(x...) { open $x close }
+macro log(level, rest...) { write($level, $rest) }
+macro write(a, b...) { w $a $b...{ item $b } done }
+macro swap(a, rest...) { all($rest, $a) }
+macro outer(r...) { mid(x, $r) }
+macro mid(a, r...) { all($r, y) }
+macro glue(a, r...) { all($a z $r) }
+all()
+all(a)
+all(a, b c, { d; e })
+log(1)
+log(1, 2)
+log(1, 2, 3, 4)
+swap(1, 2, 3)
+outer(1, 2)
+glue(1, 2, 3)

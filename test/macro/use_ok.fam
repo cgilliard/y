@@ -1,0 +1,6 @@
+// use statements: the file is there, and the name is defined
+use base::*;
+use base::lit; use base::putc;use base::init;
+use m::double;
+use m::*;
+double(7)

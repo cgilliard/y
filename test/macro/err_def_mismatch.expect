@@ -1,0 +1,2 @@
+test/macro/err_def_mismatch.fam:1:19: error: expected ')' to close the '(' at 1:14
+exit 1

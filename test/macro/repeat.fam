@@ -1,0 +1,18 @@
+// $x...{ } is once for each argument
+macro sum(first, rest...) { $first $rest...{ $rest plus } }
+macro all(x...) { open $x...{ one $x } close }
+macro pair(a, b) { p $a $b }
+macro pairs(r...) { $r...{ pair($r, $r) } }
+macro grid(r...) { $r...{ row $r...{ cell $r } } }
+macro total(a...) { sum($a) }
+macro empty(r...) { before $r...{ } after }
+sum(1, 2, 3)
+sum(1)
+all()
+all(a)
+all(a, b c, { d; e })
+pairs(u, v)
+grid(m, n)
+total(1, 2, 3)
+total(7)
+empty(1, 2)

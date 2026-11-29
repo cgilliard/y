@@ -1,0 +1,2 @@
+test/macro/err_too_long.fam:1:7: error: 'averylongname' is not defined
+exit 1

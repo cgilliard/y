@@ -1,0 +1,33 @@
+open
+close
+open
+a
+close
+open
+a
+b
+c
+d
+
+e
+close
+w
+1 done
+w
+1 item
+2 done
+w
+1 item
+2 item
+3 item
+4 done
+open
+2 3 1 close
+open
+1 2 y
+close
+open
+1 z
+2 3 close
+
+exit 0
