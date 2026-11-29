@@ -98,6 +98,8 @@ B7020100 ,   // lui  t0, 0x10            ( t0 = 0x10000 = 64 KiB )
 //        Emits  lui t1,%hi ; addi t1,t1,%lo ; addi sp,sp,-4 ; sw t1,0(sp)
 //        — lui+addi covers the full 32-bit range (the +0x800 rounds %hi
 //        so a set bit 11 in %lo doesn't corrupt it). :I word.
+//        It emits at s3, the core's output cursor. (At compile time gp is
+//        not that: it is the library's heap pointer, as at run time.)
 :I lit
 63628205 ,   // bltu tp, s8, work        ( cstack has an item -> work; else abort )
 abort        // cstack underflow (16-instr fragment)
@@ -116,22 +118,22 @@ B3F3C301 ,   // and  t2, t2, t3          ( mask %lo to 12 bits )
 931EC300 ,   // slli t4, t1, 12          ( lui imm field )
 130F7033 ,   // addi t5, x0, 0x337       ( lui t1 opcode template )
 B3EEEE01 ,   // or   t4, t4, t5
-23A0D101 ,   // sw   t4, 0(gp)           ( emit: lui t1, %hi )
-93814100 ,   // addi gp, gp, 4
+23A0D901 ,   // sw   t4, 0(s3)           ( emit: lui t1, %hi )
+93894900 ,   // addi s3, s3, 4
 939E4301 ,   // slli t4, t2, 20          ( addi imm field )
 370F0300 ,   // lui  t5, 0x30
 130F3F31 ,   // addi t5, t5, 0x313       ( addi t1,t1 opcode template )
 B3EEEE01 ,   // or   t4, t4, t5
-23A0D101 ,   // sw   t4, 0(gp)           ( emit: addi t1, t1, %lo )
-93814100 ,   // addi gp, gp, 4
+23A0D901 ,   // sw   t4, 0(s3)           ( emit: addi t1, t1, %lo )
+93894900 ,   // addi s3, s3, 4
 B70EC1FF ,   // lui  t4, 0xFFC10
 938E3E11 ,   // addi t4, t4, 0x113       ( = 0xFFC10113 )
-23A0D101 ,   // sw   t4, 0(gp)           ( emit: addi sp, sp, -4 )
-93814100 ,   // addi gp, gp, 4
+23A0D901 ,   // sw   t4, 0(s3)           ( emit: addi sp, sp, -4 )
+93894900 ,   // addi s3, s3, 4
 B72E6100 ,   // lui  t4, 0x612
 938E3E02 ,   // addi t4, t4, 0x23        ( = 0x00612023 )
-23A0D101 ,   // sw   t4, 0(gp)           ( emit: sw t1, 0(sp) )
-93814100 ,   // addi gp, gp, 4
+23A0D901 ,   // sw   t4, 0(s3)           ( emit: sw t1, 0(sp) )
+93894900 ,   // addi s3, s3, 4
 ;
 
 // putc  ( c -- )   RUNTIME: pop a byte off the data stack, write to UART.
