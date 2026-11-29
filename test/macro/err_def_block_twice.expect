@@ -1,0 +1,2 @@
+test/macro/err_def_block_twice.fam:1:13: error: parameter 'a' is named twice
+exit 1

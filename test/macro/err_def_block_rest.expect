@@ -1,0 +1,2 @@
+test/macro/err_def_block_rest.fam:1:15: error: a macro with a '...' parameter cannot have block parameters
+exit 1

@@ -11,7 +11,8 @@ Where there is a real choice still to try out, it is marked **Option** and
 listed again at the end.
 
 **What is built so far:** sections 0 to 3, in `lib/macro.S`: the tokens,
-macro definitions and calls, and the errors. `tools/famc` compiles `.fam`
+macro definitions and calls (block parameters and the calls without
+parentheses among them), and the errors. `tools/famc` compiles `.fam`
 files; `tools/famc --expand FILE.fam` writes what a file becomes, and
 `--tokens` its tokens. `scripts/test.sh` checks all three against
 `test/tokens/`, `test/macro/` and `test/run/`. Section 4 is what is not
@@ -146,6 +147,16 @@ the arguments that are left, however many, including none:
     macro name(p1, rest...) { body }
     macro name(all...) { body }
 
+A parameter written in braces is a **block parameter**: its argument is a
+`{ ... }` block. Block parameters come after the others, and one may have a
+word before it, which is then to be written before its block in a call:
+
+    macro while(condition, {body}) { ... }
+    macro if(condition, {then}, else {otherwise}) { ... }
+
+In the body they are `$body`, `$then`, `$otherwise`, like any parameter. A
+macro cannot have both a `...` parameter and block parameters.
+
 ### Calling
 
     name(arg1, arg2)
@@ -163,6 +174,26 @@ the arguments that are left, however many, including none:
 - With nothing between the parentheses, `f()`, there are no arguments;
   except that for a macro of exactly one parameter it is that one
   argument, empty.
+
+A macro with block parameters can be called in two more ways. Its blocks
+may be written after the parentheses, and then the parentheses may be left
+out as well:
+
+    while(x, { a })        all in the parentheses
+    while (x) { a }        the block after them
+    while x { a }          and no parentheses
+
+- Without parentheses, the arguments are what is before the first `{` that
+  is in no bracket, split at commas as usual. So such an argument cannot
+  itself begin with a block. If what follows the name begins with `(`, that
+  is the parentheses of the call: `while (a) b { }` is not a call with the
+  argument `(a) b`.
+- A block parameter with no word before it must have its block.
+- One with a word may be left out, and then has nothing in it:
+  `if c { t }` and `if c { t } else { e }` are both calls of the `if` above.
+- For the last parameter, if it has a word, a call of a macro may stand
+  where the block would: `if a { x } else if b { y } else { z }`. That call
+  is the argument, whole.
 
 ### Expanding
 
@@ -278,6 +309,11 @@ The messages. `X` stands for the token or name concerned:
 | too few or too many arguments | `wrong number of arguments for macro 'X': expected N, got M` (`expected at least N` for one with `...`) |
 | `$X` in a body where the macro has no parameter `X`, or outside any body | `'$X' is not a parameter of this macro`, `'$X' is only allowed in a macro's body` |
 | `$X...` in a body with no block after it, or for a parameter without `...` | `expected '{' after '$X...'`, `'$X' is not a parameter with '...'` |
+| a block parameter not written `{name}` | `expected a parameter's name after '{'`, `expected '}' after the block parameter's name` |
+| an ordinary parameter after a block parameter | `a parameter after a block parameter must be a block parameter too` |
+| a block parameter in a macro with `...` | `a macro with a '...' parameter cannot have block parameters` |
+| a call without its block, or without parentheses and with no `{` | `expected '{' after the arguments of macro 'X'` |
+| after the word of a block parameter, neither a block nor (for the last parameter) a macro's call | `expected '{' after 'X'` |
 | expansion nested too deeply | `macro expansion is too deep (in macro 'X')` |
 | `use` not followed by a path | `expected a path after 'use': file::name or file::*` |
 | a path of one name | `a use statement names a file and something in it: file::name or file::*` |
@@ -301,8 +337,6 @@ decide on paper.
   expansions. The library will need some compile-time conditionals for
   that. What form they take is the first design question after the core
   works.
-- **(e) Calls without parentheses,** `while cond { ... }` for
-  `while(cond, { ... })`. Wanted, but it can be added once plain calls work.
 - **(f) Infix,** rewriting `a + b` to `add(a, b)`. Also wanted, also later;
   the punctuators are already tokens so that nothing in section 1 has to
   change for it.

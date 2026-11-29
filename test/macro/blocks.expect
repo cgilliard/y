@@ -1,0 +1,50 @@
+begin
+x
+test
+a
+again
+begin
+x
+test
+a
+again
+begin
+x
+test
+a
+again
+begin
+x
+5 less
+test
+a
+
+b
+again
+begin
+a
+again
+begin
+a
+again
+begin
+a
+again
+1 2 do
+a
+end
+1 2 do
+a
+end
+begin
+x
+test
+begin
+y
+test
+a
+again
+b
+again
+
+exit 0

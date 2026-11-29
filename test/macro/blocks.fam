@@ -1,0 +1,16 @@
+// block parameters: the blocks may be after the parentheses, and the
+// parentheses may be left out
+macro while(condition, {body}) { begin $condition test $body again }
+macro loop({body}) { begin $body again }
+macro lt(a, b) { $a $b less }
+macro pair(a, b, {body}) { $a $b do $body end }
+while(x, { a })
+while (x) { a }
+while x { a }
+while lt(x, 5) { a; b }
+loop { a }
+loop() { a }
+loop({ a })
+pair(1, 2) { a }
+pair 1, 2 { a }
+while x { while y { a } b }

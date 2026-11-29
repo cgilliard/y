@@ -1,0 +1,2 @@
+test/macro/err_block_unclosed.fam:2:17: error: expected ')' to close the '(' at 2:13
+exit 1

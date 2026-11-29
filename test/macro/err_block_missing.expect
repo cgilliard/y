@@ -1,0 +1,2 @@
+test/macro/err_block_missing.fam:3:1: error: expected '{' after the arguments of macro 'while'
+exit 1

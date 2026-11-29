@@ -1,0 +1,4 @@
+// arguments that are passed on, and blocks after them
+macro show(a, b, {body}) { $a $b do $body end }
+macro both(r...) { show($r) { x } }
+both(1, 2)

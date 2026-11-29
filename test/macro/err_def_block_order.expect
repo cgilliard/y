@@ -1,0 +1,2 @@
+test/macro/err_def_block_order.fam:1:14: error: a parameter after a block parameter must be a block parameter too
+exit 1

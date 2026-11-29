@@ -109,9 +109,25 @@
 .equ    S_E2,        108
 .equ    S_E3,        112
 .equ    S_E4,        116                # (print_pos's own)
-.equ    S_V7,        120
-.equ    S_V8,        124
-.equ    S_FILES,     128                # the files: name, first byte, end
+# for a call's arguments (see call):
+.equ    S_REC,       120                # the call they are put in
+.equ    S_SKIP,      124                # 1: they are only gone past
+.equ    S_CNT,       128                # how many there are so far
+.equ    S_PEND,      132                # where a last argument that is a call starts
+.equ    S_TERM,      136                # what ends the list: ) or {
+.equ    S_OPEN,      140                # the list's (
+.equ    S_BASE,      144                # sp when no bracket inside is open
+.equ    S_SAVE,      148                # a3 before a token that may not be read
+.equ    S_ASTART,    152                # this argument: where it starts,
+.equ    S_AEND,      156                #   where it ends,
+.equ    S_ATOKS,     160                #   how many tokens it has,
+.equ    S_AFIRST,    164                #   and its first token, if that is a $x
+.equ    S_COMMA,     168                # 1 once the list has had a comma
+.equ    S_PARAM,     172                # the block parameter being looked for
+.equ    S_KW0,       176                # the word before a block: from here
+.equ    S_KW1,       180                #   to here (in define: its length)
+.equ    S_OUTPOS,    184                # where the call being read begins
+.equ    S_FILES,     256                # the files: name, first byte, end
 .equ    MAX_FILES,   64
 .equ    S_ARENA_BASE, 0x400
 .equ    ARENA_SIZE,  0x100000
@@ -146,7 +162,13 @@
 .equ    M_VAR,       16                 # 1 if the last parameter has ...
 .equ    M_BODY,      20
 .equ    M_BODYEND,   24
-.equ    M_PARAMS,    28                 # the parameters: name and length of each
+.equ    M_NBLOCKS,   28                 # how many block parameters, which are the last
+.equ    M_PARAMS,    32                 # the parameters, 16 bytes each:
+.equ    P_NAME,      0                  #   its name,
+.equ    P_LEN,       4                  #   and how long that is;
+.equ    P_KW,        8                  #   for a block parameter, the word before
+.equ    P_KWLEN,     12                 #   it, and how long that is (0: none)
+.equ    P_SIZE,      16
 
 # The kinds of token.
 .equ    K_END,       0
@@ -814,108 +836,348 @@ repeat_copy:
     j       main
 
 # call: a1 = a macro, and [a2, a3) is its name: read its arguments, and
-# then its body.
+# then its body.  The arguments can be written three ways:
+#     name(a, b, { block })       all in the parentheses
+#     name(a, b) { block }        the blocks after them
+#     name a, b { block }         and no parentheses at all
+# the last two only for a macro that has block parameters.  A block
+# parameter that has a word before it -- `else {otherwise}` -- is given by
+# that word and the block; or is left out, and then has nothing in it, as
+# have the block parameters after it.  And where the last parameter is
+# such a one, a call of a macro may stand for the block: `else if ...`.
+# That call is not read as a call here, only gone past, to find where it
+# ends: `shape` is done again for it, S_SKIP set, and what it is gone past
+# becomes the one argument (S_PEND is where it starts).
 call:
     sw      a1, S_M(a7)
     sw      a2, S_CALLPOS(a7)
+    sw      a2, S_OUTPOS(a7)
     sw      a2, S_T0(a7)                # (its name, for any message)
     sw      a3, S_T1(a7)
-    CALL    lex
-    NOT_PUNCT 0x28, call_no_paren
+    sw      zero, S_SKIP(a7)
+    sw      zero, S_PEND(a7)
     lw      t3, S_XFREE(a7)             # the call goes here
     addi    t0, t3, R_ARGS + A_SIZE + F_SIZE
     lw      t1, S_XEND(a7)
     bltu    t1, t0, too_deep
-    sw      t3, S_V1(a7)
-    lw      t0, S_M(a7)
-    sw      t0, R_MACRO(t3)
+    sw      t3, S_REC(a7)
+    sw      a1, R_MACRO(t3)
     sw      zero, R_NARGS(t3)
-    sw      zero, S_V7(a7)              # how many tokens this argument has
-    sw      sp, S_V2(a7)                # sp when no bracket inside is open
-    sw      a2, S_V3(a7)                # the (
-    sw      zero, S_V4(a7)              # where this argument starts: nowhere yet
-    sw      zero, S_V5(a7)              # 1 once there has been a comma
-call_token:
+# shape: the arguments of a call of the macro S_M, a3 being past its name.
+shape:
+    sw      zero, S_CNT(a7)
+    sw      a3, S_SAVE(a7)
     CALL    lex
-    beqz    a0, call_unclosed
+    NOT_PUNCT 0x28, shape_bare
+    li      t0, ')'
+    sw      t0, S_TERM(a7)              # the list ends at the )
+    sw      a2, S_OPEN(a7)
+    j       list
+shape_bare:
+    lw      t0, S_M(a7)
+    lw      t0, M_NBLOCKS(t0)
+    beqz    t0, call_no_paren
+    lw      a3, S_SAVE(a7)              # that token is not read yet
+    li      t0, '{'
+    sw      t0, S_TERM(a7)              # the list ends before the first {
+# list: the arguments that have commas between them.
+list:
+    sw      sp, S_BASE(a7)              # sp when no bracket inside is open
+    sw      zero, S_ASTART(a7)          # where this argument starts: nowhere yet
+    sw      zero, S_COMMA(a7)           # 1 once there has been a comma
+    sw      zero, S_ATOKS(a7)           # how many tokens this argument has
+list_token:
+    sw      a3, S_SAVE(a7)
+    CALL    lex
+    beqz    a0, list_ended
     li      t0, K_PUNCT
-    bne     a0, t0, call_content
+    bne     a0, t0, list_content
     sub     t0, a3, a2
     li      t1, 1
-    bne     t0, t1, call_content
+    bne     t0, t1, list_content
     lbu     t0, 0(a2)
-    li      t1, '('
-    beq     t0, t1, call_open
-    li      t1, '['
-    beq     t0, t1, call_open
     li      t1, '{'
-    beq     t0, t1, call_open
+    bne     t0, t1, list_bracket
+    lw      t1, S_BASE(a7)
+    bne     sp, t1, list_open
+    lw      t1, S_TERM(a7)
+    li      t2, '{'
+    bne     t1, t2, list_open
+    lw      a3, S_SAVE(a7)              # the { that ends the list: it is a
+    lw      t0, S_ASTART(a7)            # block's, and not read yet
+    lw      t1, S_COMMA(a7)
+    or      t0, t0, t1
+    beqz    t0, trailing                # nothing before it
+    CALL    add_arg
+    j       trailing
+list_bracket:
+    li      t1, '('
+    beq     t0, t1, list_open
+    li      t1, '['
+    beq     t0, t1, list_open
     li      t1, ')'
-    beq     t0, t1, call_close
+    beq     t0, t1, list_close
     li      t1, ']'
-    beq     t0, t1, call_close
+    beq     t0, t1, list_close
     li      t1, '}'
-    beq     t0, t1, call_close
+    beq     t0, t1, list_close
     li      t1, ','
-    bne     t0, t1, call_content
-    lw      t1, S_V2(a7)
-    bne     sp, t1, call_content        # a comma inside brackets
+    bne     t0, t1, list_content
+    lw      t1, S_BASE(a7)
+    bne     sp, t1, list_content        # a comma inside brackets
     CALL    add_arg
     li      t0, 1
-    sw      t0, S_V5(a7)
-    sw      zero, S_V4(a7)
-    sw      zero, S_V7(a7)
-    j       call_token
-call_open:
+    sw      t0, S_COMMA(a7)
+    sw      zero, S_ASTART(a7)
+    sw      zero, S_ATOKS(a7)
+    j       list_token
+list_open:
     addi    sp, sp, -4
     bltu    sp, s9, fatal_brackets
     sw      a2, 0(sp)
-    j       call_content
-call_close:
-    lw      t1, S_V2(a7)
-    beq     sp, t1, call_end            # nothing inside is open
+    j       list_content
+list_close:
+    lw      t1, S_BASE(a7)
+    beq     sp, t1, list_end            # nothing inside is open
     lw      t2, 0(sp)                   # it must close the last one opened
     lbu     t3, 0(t2)
     addi    t3, t3, 1                   # ( and )
     li      t4, ')'
-    beq     t3, t4, call_close_which
+    beq     t3, t4, list_close_which
     addi    t3, t3, 1                   # [ and ], { and }
-call_close_which:
-    beq     t0, t3, call_closed
+list_close_which:
+    beq     t0, t3, list_closed
     mv      t0, t2
     mv      a1, a2
     j       unclosed
-call_closed:
+list_closed:
     addi    sp, sp, 4
-call_content:
-    lw      t0, S_V4(a7)
-    bnez    t0, call_content_end
-    sw      a2, S_V4(a7)                # the argument's first token:
-    sw      zero, S_V8(a7)
+list_content:
+    lw      t0, S_ASTART(a7)
+    bnez    t0, list_content_end
+    sw      a2, S_ASTART(a7)            # the argument's first token:
+    sw      zero, S_AFIRST(a7)
     li      t0, K_PARAM
-    bne     a0, t0, call_content_end
-    sw      a2, S_V8(a7)                # a $x (see add_arg)
-call_content_end:
-    sw      a3, S_V6(a7)
-    lw      t0, S_V7(a7)
+    bne     a0, t0, list_content_end
+    sw      a2, S_AFIRST(a7)            # a $x (see add_arg)
+list_content_end:
+    sw      a3, S_AEND(a7)
+    lw      t0, S_ATOKS(a7)
     addi    t0, t0, 1
-    sw      t0, S_V7(a7)
-    j       call_token
-call_end:
-    li      t1, ')'
-    beq     t0, t1, call_end_paren
-    lw      t0, S_V3(a7)                # a ] or } where the ) should be
+    sw      t0, S_ATOKS(a7)
+    j       list_token
+list_end:
+    lw      t1, S_TERM(a7)
+    li      t2, ')'
+    bne     t1, t2, block_missing       # no parentheses, and no { come to
+    beq     t0, t2, list_end_paren
+    lw      t0, S_OPEN(a7)              # a ] or } where the ) should be
     mv      a1, a2
     j       unclosed
-call_end_paren:
-    lw      t0, S_V4(a7)                # the last argument -- unless there was
-    lw      t1, S_V5(a7)                # nothing at all between the ( and )
+list_end_paren:
+    lw      t0, S_ASTART(a7)            # the last argument -- unless there was
+    lw      t1, S_COMMA(a7)             # nothing at all between the ( and )
     or      t0, t0, t1
-    beqz    t0, call_count
+    beqz    t0, trailing
     CALL    add_arg
-call_count:
-    lw      t3, S_V1(a7)
+    j       trailing
+list_ended:
+    lw      t1, S_TERM(a7)
+    li      t2, ')'
+    bne     t1, t2, block_missing
+    lw      t0, S_OPEN(a7)              # the (, or what is open inside
+    lw      t1, S_BASE(a7)
+    beq     sp, t1, list_ended_at
+    lw      t0, 0(sp)
+list_ended_at:
+    mv      a1, a3
+    j       unclosed
+
+# trailing: the blocks after the list, for the block parameters that have
+# no argument yet.
+trailing:
     lw      t4, S_M(a7)
+    lw      t0, S_CNT(a7)
+    lw      t1, M_NPARAMS(t4)
+    bgeu    t0, t1, shape_end           # every parameter has its argument
+    lw      t2, M_NBLOCKS(t4)
+    sub     t2, t1, t2
+    bltu    t0, t2, shape_end           # the next is not a block parameter
+    slli    t3, t0, 4
+    add     t3, t4, t3
+    sw      t3, S_PARAM(a7)
+    sw      a3, S_SAVE(a7)
+    CALL    lex
+    lw      t3, S_PARAM(a7)
+    lw      t0, M_PARAMS+P_KWLEN(t3)
+    beqz    t0, trailing_block          # no word before it: its { is to be here
+    li      t1, K_IDENT
+    bne     a0, t1, trailing_none
+    sub     t1, a3, a2
+    bne     t1, t0, trailing_none
+    lw      t2, M_PARAMS+P_KW(t3)
+    li      t1, 0
+trailing_word:
+    add     t5, t2, t1
+    lbu     t5, 0(t5)
+    add     t6, a2, t1
+    lbu     t6, 0(t6)
+    bne     t5, t6, trailing_none
+    addi    t1, t1, 1
+    bne     t1, t0, trailing_word
+    sw      a2, S_KW0(a7)               # the word: a block is next,
+    sw      a3, S_KW1(a7)
+    CALL    lex
+    NOT_PUNCT 0x7B, trailing_chain
+    j       block
+trailing_none:
+    lw      a3, S_SAVE(a7)              # not the word: this block is left out,
+    sw      zero, S_ASTART(a7)          # and has nothing in it
+    sw      zero, S_ATOKS(a7)
+    mv      a2, a3
+    CALL    add_arg
+    j       trailing
+trailing_block:
+    NOT_PUNCT 0x7B, block_missing
+# block: a2 is at a {: to the } that closes it is one argument.
+block:
+    sw      a2, S_ASTART(a7)
+    sw      sp, S_BASE(a7)
+block_push:
+    addi    sp, sp, -4
+    bltu    sp, s9, fatal_brackets
+    sw      a2, 0(sp)
+block_token:
+    CALL    lex
+    beqz    a0, block_ended
+    li      t0, K_PUNCT
+    bne     a0, t0, block_token
+    sub     t0, a3, a2
+    li      t1, 1
+    bne     t0, t1, block_token
+    lbu     t0, 0(a2)
+    li      t1, '('
+    beq     t0, t1, block_push
+    li      t1, '['
+    beq     t0, t1, block_push
+    li      t1, '{'
+    beq     t0, t1, block_push
+    li      t1, ')'
+    beq     t0, t1, block_close
+    li      t1, ']'
+    beq     t0, t1, block_close
+    li      t1, '}'
+    bne     t0, t1, block_token
+block_close:
+    lw      t2, 0(sp)                   # it must close the last one opened
+    lbu     t3, 0(t2)
+    addi    t3, t3, 1                   # ( and )
+    li      t4, ')'
+    beq     t3, t4, block_close_which
+    addi    t3, t3, 1                   # [ and ], { and }
+block_close_which:
+    beq     t0, t3, block_closed
+    mv      t0, t2
+    mv      a1, a2
+    j       unclosed
+block_closed:
+    addi    sp, sp, 4
+    lw      t0, S_BASE(a7)
+    bne     sp, t0, block_token
+    sw      a3, S_AEND(a7)              # that was the block's }
+    li      t0, 2
+    sw      t0, S_ATOKS(a7)
+    CALL    add_arg
+    j       trailing
+block_ended:
+    lw      t0, 0(sp)
+    mv      a1, a3
+    j       unclosed
+# After the word, not a {.  If it is the last parameter and a macro's name,
+# that macro's call is the argument: go past it.
+trailing_chain:
+    lw      t4, S_M(a7)
+    lw      t0, S_CNT(a7)
+    lw      t1, M_NPARAMS(t4)
+    addi    t1, t1, -1
+    bne     t0, t1, block_word_missing
+    li      t0, K_IDENT
+    bne     a0, t0, block_word_missing
+    CALL    find_macro
+    beqz    a1, block_word_missing
+    lw      t0, S_SKIP(a7)
+    bnez    t0, trailing_chain_on
+    sw      a2, S_PEND(a7)              # the argument of the call being read
+trailing_chain_on:                      # starts here
+    li      t0, 1
+    sw      t0, S_SKIP(a7)
+    sw      a1, S_M(a7)
+    sw      a2, S_CALLPOS(a7)
+    j       shape
+block_word_missing:
+    lw      t0, S_KW0(a7)
+    sw      t0, S_T0(a7)
+    lw      t0, S_KW1(a7)
+    sw      t0, S_T1(a7)
+    ERROR   m_block_word, a2
+block_missing:
+    lw      t4, S_M(a7)
+    lw      t0, M_NAME(t4)
+    sw      t0, S_T0(a7)
+    lw      t1, M_LEN(t4)
+    add     t0, t0, t1
+    sw      t0, S_T1(a7)
+    ERROR   m_block_missing, a2
+
+# shape_end: the call's text ends at a3.
+shape_end:
+    lw      t3, S_REC(a7)
+    lw      t4, R_MACRO(t3)
+    lw      t0, R_NARGS(t3)
+    lw      t1, S_PEND(a7)
+    beqz    t1, shape_fill
+# a call was gone past: it is the last argument
+    slli    t2, t0, 4
+    add     t2, t3, t2
+    addi    t5, t2, R_ARGS + A_SIZE + F_SIZE
+    lw      t6, S_XEND(a7)
+    bltu    t6, t5, too_deep
+    sw      t1, R_ARGS+A_START(t2)
+    sw      a3, R_ARGS+A_END(t2)
+    lw      t5, F_ENV(a5)
+    sw      t5, R_ARGS+A_ENV(t2)
+    addi    t0, t0, 1
+    sw      t0, R_NARGS(t3)
+    j       call_count
+# the block parameters that were left out have arguments with nothing in them
+shape_fill:
+    lw      t1, M_NPARAMS(t4)
+    bgeu    t0, t1, call_count
+    lw      t2, M_NBLOCKS(t4)
+    sub     t2, t1, t2
+    bltu    t0, t2, call_count          # not a block parameter: too few
+    slli    t2, t0, 4
+    add     t5, t4, t2
+    lw      t5, M_PARAMS+P_KWLEN(t5)
+    beqz    t5, call_count              # one that cannot be left out
+    add     t2, t3, t2
+    addi    t5, t2, R_ARGS + A_SIZE + F_SIZE
+    lw      t6, S_XEND(a7)
+    bltu    t6, t5, too_deep
+    sw      a3, R_ARGS+A_START(t2)
+    sw      a3, R_ARGS+A_END(t2)
+    sw      zero, R_ARGS+A_ENV(t2)
+    addi    t0, t0, 1
+    sw      t0, R_NARGS(t3)
+    j       shape_fill
+call_count:
+    lw      t3, S_REC(a7)
+    lw      t4, R_MACRO(t3)
+    lw      t0, M_NAME(t4)              # (its name, for any message)
+    sw      t0, S_T0(a7)
+    lw      t1, M_LEN(t4)
+    add     t0, t0, t1
+    sw      t0, S_T1(a7)
     lw      t0, R_NARGS(t3)
     lw      t1, M_NPARAMS(t4)
     lw      t2, M_VAR(t4)
@@ -924,22 +1186,22 @@ call_count:
     bnez    t0, call_count_bad
     li      a1, 1
     bne     t1, a1, call_count_bad
-    sw      a2, R_ARGS+A_START(t3)      # f() for one parameter: one argument,
-    sw      a2, R_ARGS+A_END(t3)        # with nothing in it
+    sw      a3, R_ARGS+A_START(t3)      # f() for one parameter: one argument,
+    sw      a3, R_ARGS+A_END(t3)        # with nothing in it
     sw      zero, R_ARGS+A_ENV(t3)
     sw      a1, R_NARGS(t3)
     j       call_body
 call_count_bad:
     sw      t1, S_N1(a7)
     sw      t0, S_N2(a7)
-    lw      t2, S_CALLPOS(a7)
+    lw      t2, S_OUTPOS(a7)
     ERROR   m_count, t2
 call_count_var:
     addi    t1, t1, -1                  # all but the one with ... must be there
     bgeu    t0, t1, call_body
     sw      t1, S_N1(a7)
     sw      t0, S_N2(a7)
-    lw      t2, S_CALLPOS(a7)
+    lw      t2, S_OUTPOS(a7)
     ERROR   m_count_var, t2
 call_body:
     lw      t0, R_NARGS(t3)
@@ -953,28 +1215,27 @@ call_body:
     CALL    push_frame
     j       main
 call_no_paren:
+    lw      t4, S_M(a7)
+    lw      t0, M_NAME(t4)
+    sw      t0, S_T0(a7)
+    lw      t1, M_LEN(t4)
+    add     t0, t0, t1
+    sw      t0, S_T1(a7)
     lw      t2, S_CALLPOS(a7)
     ERROR   m_call_paren, t2
-call_unclosed:
-    lw      t0, S_V3(a7)                # the (, or what is open inside
-    lw      t1, S_V2(a7)
-    beq     sp, t1, call_unclosed_at
-    lw      t0, 0(sp)
-call_unclosed_at:
-    mv      a1, a3
-    j       unclosed
 
-# add_arg: one more argument of the call S_V1: from S_V4 to S_V6, or with
-# nothing in it, at the , or ) which is at a2.  But an argument that is
-# just $x, x being the parameter with ... of the macro whose body this is,
-# is not one argument: it is all the arguments that $x has, each one an
-# argument of this call.  (That is how they are passed on.)
+# add_arg: one more argument: from S_ASTART to S_AEND, or with nothing in
+# it, at the , or ) which is at a2.  It is put in the call S_REC, unless
+# S_SKIP; and counted in S_CNT.  But an argument that is just $x, x being
+# the parameter with ... of the macro whose body this is, is not one
+# argument: it is all the arguments that $x has, each one an argument of
+# this call.  (That is how they are passed on.)
 add_arg:
-    lw      t3, S_V1(a7)
-    lw      t0, S_V7(a7)
+    lw      t3, S_REC(a7)
+    lw      t0, S_ATOKS(a7)
     li      t1, 1
     bne     t0, t1, add_arg_one         # not one token
-    lw      t0, S_V8(a7)
+    lw      t0, S_AFIRST(a7)
     beqz    t0, add_arg_one             # not a $x
     lw      t4, F_ENV(a5)
     beqz    t4, add_arg_one             # not in a macro's body
@@ -982,10 +1243,10 @@ add_arg:
     lw      t1, M_VAR(a1)
     beqz    t1, add_arg_one             # which has no parameter with ...
     addi    t0, t0, 1
-    lw      t1, S_V6(a7)
+    lw      t1, S_AEND(a7)
     sub     t1, t1, t0
     CALL    find_param
-    lw      t3, S_V1(a7)
+    lw      t3, S_REC(a7)
     lw      t4, F_ENV(a5)
     lw      a1, R_MACRO(t4)
     lw      t1, M_NPARAMS(a1)
@@ -994,6 +1255,8 @@ add_arg:
     lw      t2, R_NARGS(t4)
 add_arg_each:
     bgeu    t1, t2, add_arg_end
+    lw      t0, S_SKIP(a7)
+    bnez    t0, add_arg_each_count
     lw      t0, R_NARGS(t3)
     slli    t5, t0, 4
     add     t5, t3, t5
@@ -1010,17 +1273,23 @@ add_arg_each:
     sw      a1, R_ARGS+A_ENV(t5)
     addi    t0, t0, 1
     sw      t0, R_NARGS(t3)
+add_arg_each_count:
+    lw      t0, S_CNT(a7)
+    addi    t0, t0, 1
+    sw      t0, S_CNT(a7)
     addi    t1, t1, 1
     j       add_arg_each
 add_arg_one:
+    lw      t0, S_SKIP(a7)
+    bnez    t0, add_arg_one_count
     lw      t0, R_NARGS(t3)
     slli    t1, t0, 4
     add     t1, t3, t1
     addi    t2, t1, R_ARGS + A_SIZE + F_SIZE
     lw      t4, S_XEND(a7)
     bltu    t4, t2, too_deep
-    lw      t2, S_V4(a7)
-    lw      t4, S_V6(a7)
+    lw      t2, S_ASTART(a7)
+    lw      t4, S_AEND(a7)
     bnez    t2, add_arg_set
     mv      t2, a2
     mv      t4, a2
@@ -1031,6 +1300,10 @@ add_arg_set:
     sw      t2, R_ARGS+A_ENV(t1)        # macro's body it is written in
     addi    t0, t0, 1
     sw      t0, R_NARGS(t3)
+add_arg_one_count:
+    lw      t0, S_CNT(a7)
+    addi    t0, t0, 1
+    sw      t0, S_CNT(a7)
 add_arg_end:
     RET
 
@@ -1066,38 +1339,70 @@ define:
     sw      t0, M_LEN(t3)
     sw      zero, M_NPARAMS(t3)
     sw      zero, M_VAR(t3)
+    sw      zero, M_NBLOCKS(t3)
     sw      zero, S_V5(a7)              # 1 after a comma
     CALL    lex
     NOT_PUNCT 0x28, define_no_paren
+# A parameter is `name`; or `name...`, the last one; or a block parameter,
+# `{name}`, or with a word before it `word {name}`.  The block parameters
+# come after the others.
 define_param:
     CALL    lex
     li      t0, K_IDENT
     beq     a0, t0, define_param_name
+    li      t0, K_PUNCT
+    bne     a0, t0, define_param_none
+    sub     t0, a3, a2
+    li      t1, 1
+    bne     t0, t1, define_param_none
+    lbu     t0, 0(a2)
+    li      t1, '{'
+    bne     t0, t1, define_param_none
+    sw      zero, S_KW0(a7)             # {name}: no word before it
+    sw      zero, S_KW1(a7)
+    j       define_block
+define_param_none:
     lw      t0, S_V5(a7)
-    bnez    t0, define_no_param         # a name must follow a comma
+    bnez    t0, define_no_param         # a parameter must follow a comma
     NOT_PUNCT 0x29, define_no_param
     j       define_body
 define_param_name:
+    sw      a2, S_V3(a7)                # a name -- or the word before a block
+    sw      a3, S_V4(a7)                # parameter, if a { is next
+    CALL    lex
+    li      t0, K_PUNCT
+    bne     a0, t0, define_param_plain
+    sub     t0, a3, a2
+    li      t1, 1
+    bne     t0, t1, define_param_plain
+    lbu     t0, 0(a2)
+    li      t1, '{'
+    bne     t0, t1, define_param_plain
+    lw      t0, S_V3(a7)
+    sw      t0, S_KW0(a7)
+    lw      t1, S_V4(a7)
+    sub     t1, t1, t0
+    sw      t1, S_KW1(a7)
+    j       define_block
+define_param_plain:
+    sw      a0, S_V6(a7)                # (the token after the name is kept)
     lw      a1, S_M(a7)
     lw      t0, M_VAR(a1)
     bnez    t0, define_var_last         # the one with ... was to be the last
-    mv      t0, a2
-    sub     t1, a3, a2
+    lw      t0, M_NBLOCKS(a1)
+    bnez    t0, define_block_order      # and the block parameters come last
+    lw      t0, S_V3(a7)
+    lw      t1, S_V4(a7)
+    sub     t1, t1, t0
     CALL    find_param
     bgez    a0, define_param_twice
-    lw      a1, S_M(a7)
-    lw      t0, M_NPARAMS(a1)
-    slli    t1, t0, 3
-    add     t1, a1, t1
-    addi    t2, t1, M_PARAMS + 8
-    lw      t3, S_ARENA_END(a7)
-    bltu    t3, t2, fatal_macros
-    sw      a2, M_PARAMS(t1)
-    sub     t2, a3, a2
-    sw      t2, M_PARAMS+4(t1)
-    addi    t0, t0, 1
-    sw      t0, M_NPARAMS(a1)
-    CALL    lex
+    lw      t0, S_V3(a7)
+    lw      t1, S_V4(a7)
+    sub     t1, t1, t0
+    li      t2, 0
+    li      t3, 0
+    CALL    define_add
+    lw      a0, S_V6(a7)
     li      t0, K_PUNCT
     bne     a0, t0, define_param_after
     sub     t0, a3, a2
@@ -1109,6 +1414,33 @@ define_param_name:
     lw      a1, S_M(a7)                 # ...
     li      t0, 1
     sw      t0, M_VAR(a1)
+    CALL    lex
+    j       define_param_after
+# a block parameter: a3 is past its {, and S_KW0 is the word before it (of
+# S_KW1 bytes), if any
+define_block:
+    lw      a1, S_M(a7)
+    lw      t0, M_VAR(a1)
+    bnez    t0, define_block_var
+    CALL    lex
+    li      t0, K_IDENT
+    bne     a0, t0, define_block_name
+    lw      a1, S_M(a7)
+    mv      t0, a2
+    sub     t1, a3, a2
+    CALL    find_param
+    bgez    a0, define_block_twice
+    mv      t0, a2
+    sub     t1, a3, a2
+    lw      t2, S_KW0(a7)
+    lw      t3, S_KW1(a7)
+    CALL    define_add
+    lw      a1, S_M(a7)
+    lw      t0, M_NBLOCKS(a1)
+    addi    t0, t0, 1
+    sw      t0, M_NBLOCKS(a1)
+    CALL    lex
+    NOT_PUNCT 0x7D, define_block_close
     CALL    lex
 define_param_after:
     li      t0, K_PUNCT
@@ -1124,6 +1456,24 @@ define_param_after:
     li      t0, 1
     sw      t0, S_V5(a7)
     j       define_param
+# define_add: one more parameter of the macro S_M: its name is t1 bytes at
+# t0, and the word before it t3 bytes at t2 (0 for none).  Clobbers t4-t6,
+# a0, a1.
+define_add:
+    lw      a1, S_M(a7)
+    lw      t4, M_NPARAMS(a1)
+    slli    t5, t4, 4
+    add     t5, a1, t5
+    addi    t6, t5, M_PARAMS + P_SIZE
+    lw      a0, S_ARENA_END(a7)
+    bltu    a0, t6, fatal_macros
+    sw      t0, M_PARAMS+P_NAME(t5)
+    sw      t1, M_PARAMS+P_LEN(t5)
+    sw      t2, M_PARAMS+P_KW(t5)
+    sw      t3, M_PARAMS+P_KWLEN(t5)
+    addi    t4, t4, 1
+    sw      t4, M_NPARAMS(a1)
+    RET
 # The body: to the } that closes its {, the brackets inside it pairing up.
 # Its parameters are checked now, where they are written.
 define_body:
@@ -1180,7 +1530,7 @@ define_closed:
     sw      t0, M_NEXT(a1)
     sw      a1, S_MACROS(a7)
     lw      t0, M_NPARAMS(a1)
-    slli    t0, t0, 3
+    slli    t0, t0, 4
     addi    t0, t0, M_PARAMS
     add     t0, a1, t0
     sw      t0, S_ARENA(a7)
@@ -1241,9 +1591,25 @@ define_no_paren:
 define_no_param:
     ERROR   m_def_param, a2
 define_var_last:
-    ERROR   m_def_var_last, a2
-define_param_twice:
+    lw      t2, S_V3(a7)
+    ERROR   m_def_var_last, t2
+define_block_order:
+    lw      t2, S_V3(a7)
+    ERROR   m_def_block_order, t2
+define_block_var:
+    ERROR   m_def_block_var, a2
+define_block_name:
+    ERROR   m_def_block_name, a2
+define_block_close:
+    ERROR   m_def_block_close, a2
+define_block_twice:
     ERROR_TOKEN m_def_param_twice
+define_param_twice:
+    lw      t2, S_V3(a7)
+    sw      t2, S_T0(a7)
+    lw      t0, S_V4(a7)
+    sw      t0, S_T1(a7)
+    ERROR   m_def_param_twice, t2
 define_no_comma:
     ERROR   m_def_comma, a2
 define_no_body:
@@ -1457,11 +1823,11 @@ find_param:
 find_param_next:
     lw      t6, M_NPARAMS(a1)
     bgeu    a0, t6, find_param_none
-    slli    t2, a0, 3
+    slli    t2, a0, 4
     add     t2, a1, t2
-    lw      t3, M_PARAMS+4(t2)
+    lw      t3, M_PARAMS+P_LEN(t2)
     bne     t3, t1, find_param_other
-    lw      t2, M_PARAMS(t2)
+    lw      t2, M_PARAMS+P_NAME(t2)
     mv      t3, t0
     add     t4, t0, t1
 find_param_byte:
@@ -2238,6 +2604,18 @@ m_def_body:
     .asciz  "expected '{' to begin the macro's body"
 m_call_paren:
     .asciz  "expected '(' after macro '\2'"
+m_block_missing:
+    .asciz  "expected '{' after the arguments of macro '\2'"
+m_block_word:
+    .asciz  "expected '{' after '\2'"
+m_def_block_name:
+    .asciz  "expected a parameter's name after '{'"
+m_def_block_close:
+    .asciz  "expected '}' after the block parameter's name"
+m_def_block_order:
+    .asciz  "a parameter after a block parameter must be a block parameter too"
+m_def_block_var:
+    .asciz  "a macro with a '...' parameter cannot have block parameters"
 m_count:
     .asciz  "wrong number of arguments for macro '\2': expected \3, got \4"
 m_count_var:

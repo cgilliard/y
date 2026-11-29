@@ -1,0 +1,2 @@
+macro if(c, {then}, else {other}) { $c $then $other }
+if (x) { y } else z

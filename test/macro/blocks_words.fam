@@ -1,0 +1,13 @@
+// a block parameter with a word before it may be left out
+macro if(condition, {then}, else {otherwise}) { $condition if_ $then else_ $otherwise then_ }
+macro try({body}, catch {handler}, finally {cleanup}) { t $body c $handler f $cleanup e }
+if(c, { t }, { e })
+if (c) { t } else { e }
+if c { t } else { e }
+if (c) { t }
+if c { t }
+after
+try { a } catch { b } finally { c }
+try { a } finally { c }
+try { a } catch { b }
+try { a }

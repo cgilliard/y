@@ -1,0 +1,2 @@
+macro while(c, {body}) { $c $body }
+while (x) y

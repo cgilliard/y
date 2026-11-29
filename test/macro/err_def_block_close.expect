@@ -1,0 +1,2 @@
+test/macro/err_def_block_close.fam:1:11: error: expected '}' after the block parameter's name
+exit 1

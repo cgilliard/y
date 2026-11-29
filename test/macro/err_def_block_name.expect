@@ -1,0 +1,2 @@
+test/macro/err_def_block_name.fam:1:10: error: expected a parameter's name after '{'
+exit 1

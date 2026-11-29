@@ -1,0 +1,2 @@
+test/macro/err_block_not_block_macro.fam:2:1: error: expected '(' after macro 'f'
+exit 1

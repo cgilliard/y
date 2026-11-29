@@ -1,0 +1,6 @@
+// where the last parameter has a word before it, a call may stand for the block
+macro if(condition, {then}, else {otherwise}) { $condition if_ $then else_ $otherwise then_ }
+if a { x } else if b { y } else { z }
+if (a) { x } else if (b) { y } else if c { z }
+if a { x } else if b { y }
+after

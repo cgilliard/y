@@ -1,0 +1,2 @@
+test/macro/err_block_word.fam:2:19: error: expected '{' after 'else'
+exit 1
